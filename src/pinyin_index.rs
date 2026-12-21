@@ -1,5 +1,64 @@
-use crate::model::Entry;
+use crate::model::{Config, Entry, SortMode};
 use pinyin::ToPinyin;
+use std::collections::{HashMap, HashSet};
+
+/// 主界面可见条目的完整顺序：
+/// 1. 置顶项（按配置中的自定义顺序）
+/// 2. 最近打开的 3 个程序（开启时，排除已置顶项，最新在前）
+/// 3. 其余条目按拼音或使用频率排序（频率相同按拼音）
+pub fn ordered_visible_indices(
+    entries: &[Entry],
+    hidden: &HashSet<u64>,
+    config: &Config,
+) -> Vec<u32> {
+    let by_id: HashMap<u64, u32> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.id, i as u32))
+        .collect();
+    let mut placed: HashSet<u32> = HashSet::new();
+    let mut out: Vec<u32> = Vec::with_capacity(entries.len());
+
+    for id in &config.pinned {
+        if let Some(&idx) = by_id.get(id) {
+            let e = &entries[idx as usize];
+            if !hidden.contains(&e.id) && placed.insert(idx) {
+                out.push(idx);
+            }
+        }
+    }
+    if config.recent_top_enabled {
+        let mut recent_taken = 0;
+        for id in &config.recent_ids {
+            if recent_taken >= 3 {
+                break;
+            }
+            if let Some(&idx) = by_id.get(id) {
+                let e = &entries[idx as usize];
+                if !hidden.contains(&e.id) && placed.insert(idx) {
+                    out.push(idx);
+                    recent_taken += 1;
+                }
+            }
+        }
+    }
+    let mut rest: Vec<u32> = (0..entries.len() as u32)
+        .filter(|&idx| {
+            let e = &entries[idx as usize];
+            !hidden.contains(&e.id) && !placed.contains(&idx)
+        })
+        .collect();
+    if config.sort_mode == SortMode::Frequency {
+        // 稳定排序：次数相同保持原有拼音顺序
+        rest.sort_by(|&a, &b| {
+            let ca = config.usage.get(&entries[a as usize].id).copied().unwrap_or(0);
+            let cb = config.usage.get(&entries[b as usize].id).copied().unwrap_or(0);
+            cb.cmp(&ca)
+        });
+    }
+    out.extend(rest);
+    out
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Keys {
@@ -277,5 +336,86 @@ mod tests {
         assert_eq!(v[0].full, "dingding");
         assert_eq!(v[1].full, "visualstudiocode");
         assert_eq!(v[2].full, "weixin");
+    }
+
+    #[test]
+    fn ordering_pinned_recent_and_frequency() {
+        use crate::model::{LaunchTarget, ManualEntry, ManualKind, Source};
+        let mk = |name: &str, id: u64| {
+            Entry::build(
+                id,
+                name.to_string(),
+                String::new(),
+                LaunchTarget::File("x".into()),
+                String::new(),
+                Source::UserStartMenu,
+                false,
+                true,
+            )
+        };
+        let mut entries = vec![
+            mk("钉钉", 10),
+            mk("微信", 20),
+            mk("网易云音乐", 30),
+            mk("Google Chrome", 40),
+            mk("Visual Studio Code", 50),
+        ];
+        entries.sort_by(|a, b| a.sort_key.cmp(&b.sort_key).then(a.id.cmp(&b.id)));
+        let name_order = |v: &[u32]| -> Vec<String> {
+            v.iter().map(|&i| entries[i as usize].name.clone()).collect()
+        };
+        let hidden = HashSet::new();
+        let mut cfg = Config::default();
+        // 默认：纯拼音
+        let names = name_order(&ordered_visible_indices(&entries, &hidden, &cfg));
+        assert_eq!(
+            names,
+            vec!["钉钉", "Google Chrome", "Visual Studio Code", "网易云音乐", "微信"]
+        );
+        // 置顶自定义顺序：微信、钉钉排最前且顺序可自定义
+        cfg.pinned = vec![20, 10];
+        // 最近 3 个（微信已置顶被跳过）：Chrome、钉钉？钉钉已置顶跳过，取网易、VSCode
+        cfg.recent_ids = vec![40, 20, 10, 30, 50];
+        let names = name_order(&ordered_visible_indices(&entries, &hidden, &cfg));
+        assert_eq!(
+            names,
+            vec![
+                "微信",
+                "钉钉",
+                "Google Chrome",
+                "网易云音乐",
+                "Visual Studio Code"
+            ]
+        );
+        // 关闭最近置顶后，其余按拼音
+        cfg.recent_top_enabled = false;
+        let names = name_order(&ordered_visible_indices(&entries, &hidden, &cfg));
+        assert_eq!(
+            names,
+            vec!["微信", "钉钉", "Google Chrome", "Visual Studio Code", "网易云音乐"]
+        );
+        // 使用频率排序：网易 3 次、VSCode 1 次，其余 0 次按拼音
+        cfg.pinned.clear();
+        cfg.recent_top_enabled = false;
+        cfg.sort_mode = SortMode::Frequency;
+        cfg.usage.insert(30, 3);
+        cfg.usage.insert(50, 1);
+        let names = name_order(&ordered_visible_indices(&entries, &hidden, &cfg));
+        assert_eq!(
+            names,
+            vec!["网易云音乐", "Visual Studio Code", "钉钉", "Google Chrome", "微信"]
+        );
+        // 旧配置没有新字段时：最近置顶默认开启
+        let legacy = r#"{"version":1,"hotkey":{"mods":3,"vk":32},"autostart":true}"#;
+        let parsed: Config = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.recent_top_enabled);
+        assert_eq!(parsed.sort_mode, SortMode::Pinyin);
+        let _ = ManualEntry {
+            id: 1,
+            name: String::new(),
+            alias: String::new(),
+            path: String::new(),
+            kind: ManualKind::Path,
+        };
     }
 }

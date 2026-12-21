@@ -5,7 +5,7 @@ use crate::discovery::{
 use crate::icon::IconImage;
 use crate::layout::*;
 use crate::model::*;
-use crate::pinyin_index::{entry_letter_index, SearchCache};
+use crate::pinyin_index::{entry_letter_index, ordered_visible_indices, SearchCache};
 use crate::platform::{self, TrayCommand};
 use crate::render::{PaintData, PaintResult, Renderer, Theme};
 use crate::workers::{self, EventSink, IconRequest, ScanCmd, WorkerEvent};
@@ -132,6 +132,7 @@ pub struct App {
     mouse_hook_ok: bool,
     sidebar_drag: bool,
     sidebar_hover: Option<usize>,
+    reorder_pins: bool,
     theme: Theme,
     suppress_deactivate: bool,
     visible: bool,
@@ -209,6 +210,14 @@ fn run_deferred(hwnd: HWND, d: Deferred) {
                     .as_ref()
                     .and_then(|a| a.entries.get(entry_idx).cloned())
             });
+            if let Some(e) = &entry {
+                let id = e.id;
+                APP.with(|cell| {
+                    if let Some(a) = cell.borrow_mut().as_mut() {
+                        a.record_launch(id);
+                    }
+                });
+            }
             do_hide(hwnd);
             if let Some(e) = entry {
                 let sink = APP.with(|cell| cell.borrow().as_ref().map(|a| a.sink.clone()));
@@ -425,6 +434,7 @@ impl App {
             mouse_hook_ok,
             sidebar_drag: false,
             sidebar_hover: None,
+            reorder_pins: false,
             theme: Theme::system(),
             suppress_deactivate: false,
             visible: false,
@@ -472,6 +482,7 @@ impl App {
         self.caret_on = true;
         self.sidebar_drag = false;
         self.sidebar_hover = None;
+        self.reorder_pins = false;
         self.theme = Theme::system();
         self.refresh_lists(true);
     }
@@ -498,6 +509,7 @@ impl App {
         self.edit = None;
         self.composition.clear();
         self.caret_on = false;
+        self.reorder_pins = false;
         if self.sidebar_drag {
             self.sidebar_drag = false;
             self.sidebar_hover = None;
@@ -573,11 +585,7 @@ impl App {
     fn rebuild_base(&mut self) {
         let n = self.entries.len() as u32;
         let all: Vec<u32> = (0..n).collect();
-        let visible: Vec<u32> = all
-            .iter()
-            .copied()
-            .filter(|&i| !self.hidden.contains(&self.entries[i as usize].id))
-            .collect();
+        let visible = ordered_visible_indices(&self.entries, &self.hidden, &self.config);
         for e in self.entries.iter() {
             if e.icon_source.trim().is_empty() {
                 self.failed_icons.insert(e.id);
@@ -587,6 +595,64 @@ impl App {
         self.visible_all = visible;
         self.main_cache.invalidate();
         self.manage_cache.invalidate();
+    }
+
+    /// 置顶项（按自定义顺序）在当前条目数组中的下标
+    fn pinned_indices(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for id in &self.config.pinned {
+            if !seen.insert(*id) {
+                continue;
+            }
+            if let Some(idx) = self.entries.iter().position(|e| e.id == *id) {
+                out.push(idx as u32);
+            }
+        }
+        out
+    }
+
+    fn record_launch(&mut self, id: u64) {
+        self.config.recent_ids.retain(|x| *x != id);
+        self.config.recent_ids.insert(0, id);
+        self.config.recent_ids.truncate(32);
+        let count = self.config.usage.entry(id).or_insert(0);
+        *count += 1;
+        self.save_config();
+        self.rebuild_base();
+    }
+
+    fn fix_manage_scroll(&mut self) {
+        let total = self.manage_results.len();
+        if total == 0 {
+            self.manage_selected = 0;
+            self.manage_scroll = 0;
+            return;
+        }
+        self.manage_selected = self.manage_selected.min(total - 1);
+        if self.manage_selected < self.manage_scroll {
+            self.manage_scroll = self.manage_selected;
+        }
+        if self.manage_selected >= self.manage_scroll + MANAGE_ROWS {
+            self.manage_scroll = self.manage_selected + 1 - MANAGE_ROWS;
+        }
+        let max_scroll = total.saturating_sub(MANAGE_ROWS);
+        if self.manage_scroll > max_scroll {
+            self.manage_scroll = max_scroll;
+        }
+    }
+
+    fn exit_reorder(&mut self) {
+        if !self.reorder_pins {
+            return;
+        }
+        self.reorder_pins = false;
+        self.query.clear();
+        self.manage_selected = 0;
+        self.manage_scroll = 0;
+        self.manage_cache.invalidate();
+        self.refresh_lists(true);
+        self.invalidate();
     }
 
     fn fix_scroll(&mut self, rows: usize, total: usize) {
@@ -622,29 +688,18 @@ impl App {
             }
             View::Manage => {
                 let entries = self.entries.clone();
+                let base = if self.reorder_pins {
+                    self.pinned_indices()
+                } else {
+                    self.all_indices.clone()
+                };
                 self.manage_results =
-                    self.manage_cache.search(&entries, &self.all_indices, &self.query);
+                    self.manage_cache.search(&entries, &base, &self.query);
                 if reset {
                     self.manage_selected = 0;
                     self.manage_scroll = 0;
                 }
-                let total = self.manage_results.len();
-                if total == 0 {
-                    self.manage_selected = 0;
-                    self.manage_scroll = 0;
-                } else {
-                    self.manage_selected = self.manage_selected.min(total - 1);
-                    if self.manage_selected < self.manage_scroll {
-                        self.manage_scroll = self.manage_selected;
-                    }
-                    if self.manage_selected >= self.manage_scroll + MANAGE_ROWS {
-                        self.manage_scroll = self.manage_selected + 1 - MANAGE_ROWS;
-                    }
-                    let max_scroll = total.saturating_sub(MANAGE_ROWS);
-                    if self.manage_scroll > max_scroll {
-                        self.manage_scroll = max_scroll;
-                    }
-                }
+                self.fix_manage_scroll();
             }
         }
         self.rebuild_hits();
@@ -678,7 +733,9 @@ impl App {
                     .push((manage_row_rect(vpos), HitAction::ManageRow(pos)));
                 if let Some(&eidx) = self.manage_results.get(pos) {
                     if let Some(entry) = self.entries.get(eidx as usize) {
-                        for (action, rect) in manage_row_buttons(vpos, entry.manual) {
+                        for (action, rect) in
+                            manage_row_buttons(vpos, entry.manual, self.reorder_pins)
+                        {
                             self.hits
                                 .push((rect, HitAction::RowButton(pos, action)));
                         }
@@ -752,6 +809,7 @@ impl App {
         self.composition.clear();
         self.query.clear();
         self.view = View::Manage;
+        self.reorder_pins = false;
         self.manage_selected = 0;
         self.manage_scroll = 0;
         self.main_cache.invalidate();
@@ -765,6 +823,7 @@ impl App {
         self.composition.clear();
         self.query.clear();
         self.view = View::Main;
+        self.reorder_pins = false;
         self.selected = 0;
         self.scroll = 0;
         self.main_cache.invalidate();
@@ -1179,6 +1238,116 @@ impl App {
             .position(|m| stable_hash(&format!("manual:{}", m.id)) == entry.id)
     }
 
+    fn toggle_pin(&mut self, entry: &Entry) {
+        if let Some(pos) = self.config.pinned.iter().position(|x| *x == entry.id) {
+            self.config.pinned.remove(pos);
+            self.set_status(format!("已取消置顶「{}」", entry.name));
+        } else {
+            self.config.pinned.push(entry.id);
+            self.set_status(format!(
+                "已置顶「{}」，可在「置顶排序」中调整顺序",
+                entry.name
+            ));
+        }
+        self.save_config();
+        self.rebuild_base();
+        self.refresh_lists(false);
+        self.invalidate();
+    }
+
+    fn move_pinned(&mut self, entry: &Entry, delta: i32) {
+        let Some(pos) = self.config.pinned.iter().position(|x| *x == entry.id) else {
+            return;
+        };
+        let target = pos as i32 + delta;
+        if target < 0 || target as usize >= self.config.pinned.len() {
+            self.set_status(if delta < 0 {
+                "已经在最前面"
+            } else {
+                "已经在最后面"
+            });
+            self.invalidate();
+            return;
+        }
+        let np = target as usize;
+        self.config.pinned.swap(pos, np);
+        self.save_config();
+        self.rebuild_base();
+        self.refresh_lists(false);
+        if self.reorder_pins {
+            if let Some(ei) = self.entries.iter().position(|e| e.id == entry.id) {
+                if let Some(mp) = self
+                    .manage_results
+                    .iter()
+                    .position(|&i| i as usize == ei)
+                {
+                    self.manage_selected = mp;
+                    self.fix_manage_scroll();
+                    self.rebuild_hits();
+                }
+            }
+        }
+        self.set_status(format!(
+            "「{}」已{}（第 {} 位）",
+            entry.name,
+            if delta < 0 { "上移" } else { "下移" },
+            np + 1
+        ));
+        self.invalidate();
+    }
+
+    fn toggle_recent_top(&mut self) {
+        self.config.recent_top_enabled = !self.config.recent_top_enabled;
+        self.save_config();
+        self.rebuild_base();
+        self.refresh_lists(false);
+        self.set_status(if self.config.recent_top_enabled {
+            "最近打开置顶：开（最多 3 个）"
+        } else {
+            "最近打开置顶：关"
+        });
+        self.invalidate();
+    }
+
+    fn toggle_sort_mode(&mut self) {
+        self.config.sort_mode = match self.config.sort_mode {
+            SortMode::Pinyin => SortMode::Frequency,
+            SortMode::Frequency => SortMode::Pinyin,
+        };
+        self.save_config();
+        self.rebuild_base();
+        self.refresh_lists(false);
+        self.set_status(match self.config.sort_mode {
+            SortMode::Pinyin => "排序方式：拼音",
+            SortMode::Frequency => "排序方式：使用频率（置顶与最近仍在最上方）",
+        });
+        self.invalidate();
+    }
+
+    fn toggle_reorder_pins(&mut self) {
+        if self.reorder_pins {
+            self.exit_reorder();
+            self.set_status("已完成置顶排序");
+            self.invalidate();
+            return;
+        }
+        if self.pinned_indices().is_empty() {
+            self.set_status("还没有置顶项目：先在列表行点击「置顶」");
+            self.invalidate();
+            return;
+        }
+        self.reorder_pins = true;
+        self.edit = None;
+        self.composition.clear();
+        self.query.clear();
+        self.manage_selected = 0;
+        self.manage_scroll = 0;
+        self.manage_cache.invalidate();
+        self.refresh_lists(true);
+        self.set_status("置顶排序：用「上移/下移」调整顺序，Esc 返回");
+        self.invalidate();
+    }
+
     fn handle_row_action(&mut self, pos: usize, action: RowAction) {
         let Some(&ei) = self.manage_results.get(pos) else {
             return;
@@ -1187,6 +1356,9 @@ impl App {
             return;
         };
         match action {
+            RowAction::Pin => self.toggle_pin(&entry),
+            RowAction::MoveUp => self.move_pinned(&entry, -1),
+            RowAction::MoveDown => self.move_pinned(&entry, 1),
             RowAction::Alias => {
                 let cur = self
                     .config
@@ -1394,7 +1566,13 @@ impl App {
             return Deferred::None;
         }
         if self.view == View::Manage {
-            self.back_to_main();
+            if self.reorder_pins {
+                self.exit_reorder();
+                self.set_status("已退出置顶排序");
+                self.invalidate();
+            } else {
+                self.back_to_main();
+            }
             return Deferred::None;
         }
         Deferred::Hide
@@ -1471,6 +1649,7 @@ impl App {
                         theme: self.theme,
                         sidebar_drag: self.sidebar_drag,
                         sidebar_hover: self.sidebar_hover,
+                        reorder_pins: self.reorder_pins,
                     };
                     match r.paint(&data) {
                         PaintResult::Ok => {}
@@ -1642,6 +1821,9 @@ impl App {
                             self.back_to_main();
                         } else if !self.query.is_empty() {
                             self.clear_query();
+                        } else if self.reorder_pins {
+                            self.exit_reorder();
+                            self.set_status("已退出置顶排序");
                         } else {
                             self.back_to_main();
                         }
@@ -1688,6 +1870,9 @@ impl App {
                             ToolbarAction::IncludeUwp => self.toggle_include_uwp(),
                             ToolbarAction::CustomMode => self.toggle_custom_mode(),
                             ToolbarAction::CustomPaths => deferred = Deferred::PathsMenu,
+                            ToolbarAction::RecentTop => self.toggle_recent_top(),
+                            ToolbarAction::SortMode => self.toggle_sort_mode(),
+                            ToolbarAction::PinReorder => self.toggle_reorder_pins(),
                         }
                     }
                     None => {
@@ -1796,10 +1981,12 @@ impl App {
                                 deferred = Deferred::LaunchAndHide(ei as usize);
                             }
                         } else if self.view == View::Manage {
-                            if let Some(&ei) = self.manage_results.get(self.manage_selected) {
-                                if let Some(e) = self.entries.get(ei as usize).cloned() {
-                                    self.toggle_hide_entry(e.id, &e.name);
-                                    dirty = true;
+                            if !self.reorder_pins {
+                                if let Some(&ei) = self.manage_results.get(self.manage_selected) {
+                                    if let Some(e) = self.entries.get(ei as usize).cloned() {
+                                        self.toggle_hide_entry(e.id, &e.name);
+                                        dirty = true;
+                                    }
                                 }
                             }
                         }
@@ -1846,7 +2033,7 @@ impl App {
                         }
                     }
                     VK_DELETE => {
-                        if self.view == View::Manage && self.edit.is_none() {
+                        if self.view == View::Manage && self.edit.is_none() && !self.reorder_pins {
                             if let Some(&ei) = self.manage_results.get(self.manage_selected) {
                                 if let Some(e) = self.entries.get(ei as usize).cloned() {
                                     if e.manual {

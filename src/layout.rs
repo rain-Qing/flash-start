@@ -10,8 +10,8 @@ pub const SIDEBAR_W: f32 = 22.0;
 pub const SIDEBAR_LETTERS: usize = 27;
 
 pub const MANAGE_TOOLBAR_TOP: f32 = 64.0;
-pub const MANAGE_LIST_TOP: f32 = 236.0;
-pub const MANAGE_ROW_H: f32 = 50.0;
+pub const MANAGE_LIST_TOP: f32 = 246.0;
+pub const MANAGE_ROW_H: f32 = 48.0;
 pub const MANAGE_ROWS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -50,6 +50,9 @@ pub enum ToolbarAction {
     IncludeUwp,
     CustomMode,
     CustomPaths,
+    RecentTop,
+    SortMode,
+    PinReorder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +61,9 @@ pub enum RowAction {
     ToggleHide,
     Rename,
     Delete,
+    Pin,
+    MoveUp,
+    MoveDown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +78,7 @@ pub enum HitAction {
 }
 
 /// 工具栏按钮：(动作, x, 宽度, y)，统一高度 TOOLBAR_BTN_H（窄版竖向网格）
-pub const TOOLBAR_ITEMS: [(ToolbarAction, f32, f32, f32); 8] = [
+pub const TOOLBAR_ITEMS: [(ToolbarAction, f32, f32, f32); 11] = [
     (ToolbarAction::AddProgram, 6.0, 105.0, 64.0),
     (ToolbarAction::AddUrl, 116.0, 105.0, 64.0),
     (ToolbarAction::Hotkey, 6.0, 215.0, 94.0),
@@ -81,6 +87,9 @@ pub const TOOLBAR_ITEMS: [(ToolbarAction, f32, f32, f32); 8] = [
     (ToolbarAction::IncludeUwp, 6.0, 105.0, 154.0),
     (ToolbarAction::CustomMode, 116.0, 105.0, 154.0),
     (ToolbarAction::CustomPaths, 6.0, 215.0, 184.0),
+    (ToolbarAction::RecentTop, 6.0, 68.0, 214.0),
+    (ToolbarAction::SortMode, 78.0, 68.0, 214.0),
+    (ToolbarAction::PinReorder, 150.0, 71.0, 214.0),
 ];
 pub const TOOLBAR_BTN_H: f32 = 26.0;
 
@@ -136,27 +145,36 @@ pub fn toolbar_btn_rect(x: f32, w: f32, y: f32) -> Rect {
 }
 
 /// 管理行底部的小按钮矩形，按从左到右顺序返回 (动作, 矩形)
-pub fn manage_row_buttons(visible_pos: usize, manual: bool) -> Vec<(RowAction, Rect)> {
-    let top = MANAGE_LIST_TOP + visible_pos as f32 * MANAGE_ROW_H + 26.0;
+pub fn manage_row_buttons(visible_pos: usize, manual: bool, reorder: bool) -> Vec<(RowAction, Rect)> {
+    let top = MANAGE_LIST_TOP + visible_pos as f32 * MANAGE_ROW_H + 24.0;
     let h = 20.0;
     let right = W - 6.0;
-    if manual {
-        let (w1, w2, w3, gap) = (40.0, 40.0, 42.0, 2.0);
-        let x3 = right - w3;
-        let x2 = x3 - gap - w2;
-        let x1 = x2 - gap - w1;
-        vec![
-            (RowAction::Rename, Rect::new(x1, top, w1, h)),
-            (RowAction::Alias, Rect::new(x2, top, w2, h)),
-            (RowAction::Delete, Rect::new(x3, top, w3, h)),
+    let mut out = Vec::with_capacity(4);
+    let specs: &[(RowAction, f32)] = if reorder {
+        &[
+            (RowAction::MoveUp, 42.0),
+            (RowAction::MoveDown, 42.0),
+            (RowAction::Pin, 44.0),
+        ]
+    } else if manual {
+        &[
+            (RowAction::Pin, 34.0),
+            (RowAction::Rename, 32.0),
+            (RowAction::Alias, 32.0),
+            (RowAction::Delete, 34.0),
         ]
     } else {
-        let (w1, w2, gap) = (44.0, 46.0, 2.0);
-        let x2 = right - w2;
-        let x1 = x2 - gap - w1;
-        vec![
-            (RowAction::Alias, Rect::new(x1, top, w1, h)),
-            (RowAction::ToggleHide, Rect::new(x2, top, w2, h)),
+        &[
+            (RowAction::Pin, 36.0),
+            (RowAction::Alias, 38.0),
+            (RowAction::ToggleHide, 40.0),
         ]
+    };
+    let total: f32 = specs.iter().map(|(_, w)| *w).sum::<f32>() + 2.0 * (specs.len() - 1) as f32;
+    let mut x = right - total;
+    for &(action, w) in specs {
+        out.push((action, Rect::new(x, top, w, h)));
+        x += w + 2.0;
     }
+    out
 }

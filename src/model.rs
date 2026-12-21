@@ -192,6 +192,18 @@ pub struct ManualEntry {
     pub kind: ManualKind,
 }
 
+/// 主界面默认排序方式（置顶项始终在最上方）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SortMode {
+    #[default]
+    Pinyin,
+    Frequency,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     pub version: u32,
@@ -215,6 +227,21 @@ pub struct Config {
     /// 自定义扫描路径（文件夹）
     #[serde(default)]
     pub custom_paths: Vec<String>,
+    /// 置顶条目 ID，顺序即显示顺序（自定义排序）
+    #[serde(default)]
+    pub pinned: Vec<u64>,
+    /// 最近打开的条目 ID（最新在前）
+    #[serde(default)]
+    pub recent_ids: Vec<u64>,
+    /// 是否把最近打开的 3 个程序放在主界面最上方（默认开启）
+    #[serde(default = "default_true")]
+    pub recent_top_enabled: bool,
+    /// 主界面排序方式（默认拼音；可选使用频率）
+    #[serde(default)]
+    pub sort_mode: SortMode,
+    /// 启动次数（条目 ID → 次数）
+    #[serde(default)]
+    pub usage: HashMap<u64, u64>,
 }
 
 impl Default for Config {
@@ -230,6 +257,11 @@ impl Default for Config {
             include_uwp: false,
             custom_mode: false,
             custom_paths: Vec::new(),
+            pinned: Vec::new(),
+            recent_ids: Vec::new(),
+            recent_top_enabled: true,
+            sort_mode: SortMode::Pinyin,
+            usage: HashMap::new(),
         }
     }
 }
@@ -279,6 +311,20 @@ impl Config {
             }
         }
         self.custom_paths = cleaned;
+        // 置顶顺序：去重保序
+        let mut seen_pinned = std::collections::HashSet::new();
+        self.pinned.retain(|id| *id != 0 && seen_pinned.insert(*id));
+        // 最近记录：去重保序，限制保留长度
+        let mut seen_recent = std::collections::HashSet::new();
+        self.recent_ids.retain(|id| *id != 0 && seen_recent.insert(*id));
+        self.recent_ids.truncate(32);
+        // 使用频率表限制规模，避免配置无限增长
+        if self.usage.len() > 1024 {
+            let mut pairs: Vec<(u64, u64)> = self.usage.iter().map(|(k, v)| (*k, *v)).collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            pairs.truncate(1024);
+            self.usage = pairs.into_iter().collect();
+        }
     }
 }
 

@@ -193,6 +193,7 @@ pub struct PaintData<'a> {
     pub theme: Theme,
     pub sidebar_drag: bool,
     pub sidebar_hover: Option<usize>,
+    pub reorder_pins: bool,
 }
 
 #[derive(Debug)]
@@ -1087,6 +1088,9 @@ impl Renderer {
             let is_on = match action {
                 ToolbarAction::IncludeUwp => d.config.include_uwp,
                 ToolbarAction::CustomMode => d.config.custom_mode,
+                ToolbarAction::RecentTop => d.config.recent_top_enabled,
+                ToolbarAction::SortMode => d.config.sort_mode == crate::model::SortMode::Frequency,
+                ToolbarAction::PinReorder => d.reorder_pins,
                 _ => false,
             };
             self.fill_round(
@@ -1149,6 +1153,24 @@ impl Renderer {
                 ToolbarAction::CustomPaths => {
                     format!("路径: {} 个", d.config.custom_paths.len())
                 }
+                ToolbarAction::RecentTop => {
+                    if d.config.recent_top_enabled {
+                        "最近: 开".to_string()
+                    } else {
+                        "最近: 关".to_string()
+                    }
+                }
+                ToolbarAction::SortMode => match d.config.sort_mode {
+                    crate::model::SortMode::Pinyin => "排序: 拼音".to_string(),
+                    crate::model::SortMode::Frequency => "排序: 频率".to_string(),
+                },
+                ToolbarAction::PinReorder => {
+                    if d.reorder_pins {
+                        "完成排序".to_string()
+                    } else {
+                        "置顶排序".to_string()
+                    }
+                }
             };
             let color = if is_rec || is_on {
                 self.theme.accent
@@ -1159,19 +1181,6 @@ impl Renderer {
             };
             self.draw_text(rt, &label, &self.formats.button, rect, color, None);
         }
-        let scan_hint = if d.config.custom_mode {
-            "仅读取所选路径下的快捷方式"
-        } else {
-            "点击「路径」管理自定义文件夹"
-        };
-        self.draw_text(
-            rt,
-            scan_hint,
-            &self.formats.small,
-            Rect::new(8.0, 211.0, W - 16.0, 16.0),
-            self.theme.text_muted,
-            Some(&self.formats.ellipsis_small),
-        );
         self.fill_rect(rt, 0.0, MANAGE_LIST_TOP - 4.0, W, 1.0, self.theme.divider);
 
         if d.manage_results.is_empty() {
@@ -1200,6 +1209,7 @@ impl Renderer {
                 continue;
             };
             let hidden = d.hidden.contains(&entry.id);
+            let pinned = d.config.pinned.contains(&entry.id);
             let selected = pos == d.manage_selected;
             let hovered_row = d.hover == Some(HitAction::ManageRow(pos));
             let row = manage_row_rect(vpos);
@@ -1208,8 +1218,8 @@ impl Renderer {
             } else if hovered_row {
                 self.fill_round(rt, row, 8.0, self.theme.hover);
             }
-            let icon_rect = Rect::new(11.0, y + 7.0, 22.0, 22.0);
-            if !self.draw_icon(rt, entry, icon_rect.x, icon_rect.y, 22.0, d.icons) {
+            let icon_rect = Rect::new(11.0, y + 4.0, 21.0, 21.0);
+            if !self.draw_icon(rt, entry, icon_rect.x, icon_rect.y, 21.0, d.icons) {
                 self.draw_placeholder(rt, entry, icon_rect, 5.0, hidden || !entry.available);
             }
             let name_color = if hidden || !entry.available {
@@ -1221,29 +1231,54 @@ impl Renderer {
                 rt,
                 &entry.name,
                 &self.formats.name,
-                Rect::new(39.0, y + 3.0, W - 47.0, 22.0),
+                Rect::new(39.0, y + 2.0, W - 47.0, 22.0),
                 name_color,
                 Some(&self.formats.ellipsis_name),
             );
-            let (status_text, status_color) = if hidden {
-                ("已隐藏", self.theme.chip_text)
+            let buttons = manage_row_buttons(vpos, entry.manual, d.reorder_pins);
+            let status_right = buttons
+                .first()
+                .map(|(_, r)| r.x - 3.0)
+                .unwrap_or(W - 8.0);
+            let status_text = if d.reorder_pins {
+                let rank = d
+                    .config
+                    .pinned
+                    .iter()
+                    .position(|x| *x == entry.id)
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                format!("第 {rank} 位")
+            } else if hidden {
+                "已隐藏".to_string()
             } else if !entry.available {
-                ("失效", self.theme.chip_text)
+                "失效".to_string()
+            } else if pinned {
+                "已置顶".to_string()
             } else {
-                (entry.source.label(), self.theme.text_muted)
+                entry.source.label().to_string()
+            };
+            let status_color = if d.reorder_pins || hidden || !entry.available {
+                self.theme.chip_text
+            } else if pinned {
+                self.theme.accent
+            } else {
+                self.theme.text_muted
             };
             self.draw_text(
                 rt,
-                status_text,
+                &status_text,
                 &self.formats.small,
-                Rect::new(39.0, y + 26.0, 52.0, 18.0),
+                Rect::new(39.0, y + 25.0, (status_right - 39.0).max(20.0), 18.0),
                 status_color,
                 Some(&self.formats.ellipsis_small),
             );
             // 行内按钮
-            for (action, rect) in manage_row_buttons(vpos, entry.manual) {
+            for (action, rect) in buttons {
                 let hovered = d.hover == Some(HitAction::RowButton(pos, action));
                 let is_delete = action == RowAction::Delete;
+                let is_accent = (action == RowAction::Pin && pinned && !d.reorder_pins)
+                    || (action == RowAction::Pin && d.reorder_pins);
                 let bg = if hovered {
                     if is_delete {
                         self.theme.danger_bg
@@ -1254,7 +1289,17 @@ impl Renderer {
                     self.theme.btn_bg
                 };
                 self.fill_round(rt, rect, 5.0, bg);
-                self.stroke_round(rt, rect, 5.0, self.theme.btn_border, 1.0);
+                self.stroke_round(
+                    rt,
+                    rect,
+                    5.0,
+                    if is_accent {
+                        self.theme.accent
+                    } else {
+                        self.theme.btn_border
+                    },
+                    1.0,
+                );
                 let label = match action {
                     RowAction::Alias => "别名",
                     RowAction::ToggleHide => {
@@ -1266,6 +1311,15 @@ impl Renderer {
                     }
                     RowAction::Rename => "改名",
                     RowAction::Delete => "删除",
+                    RowAction::Pin => {
+                        if d.reorder_pins || pinned {
+                            "取消"
+                        } else {
+                            "置顶"
+                        }
+                    }
+                    RowAction::MoveUp => "上移",
+                    RowAction::MoveDown => "下移",
                 };
                 let color = if is_delete {
                     if hovered {
@@ -1273,6 +1327,8 @@ impl Renderer {
                     } else {
                         self.theme.text_dim
                     }
+                } else if is_accent {
+                    self.theme.accent
                 } else if hovered {
                     self.theme.text
                 } else {
@@ -1307,7 +1363,13 @@ impl Renderer {
         }
         let hint = match d.view {
             View::Main => "↑↓ 选择 · Enter 启动 · Esc 收起",
-            View::Manage => "Enter 隐藏/恢复 · Esc 返回",
+            View::Manage => {
+                if d.reorder_pins {
+                    "上移/下移调整顺序 · Esc 返回"
+                } else {
+                    "Enter 隐藏/恢复 · Esc 返回"
+                }
+            }
         };
         self.draw_text(
             rt,
@@ -1325,7 +1387,13 @@ impl Renderer {
                     format!("找到 {} 项", d.results.len())
                 }
             }
-            View::Manage => format!("{} 项", d.entries.len()),
+            View::Manage => {
+                if d.reorder_pins {
+                    format!("{} 项", d.manage_results.len())
+                } else {
+                    format!("{} 项", d.entries.len())
+                }
+            }
         };
         self.draw_text(
             rt,
