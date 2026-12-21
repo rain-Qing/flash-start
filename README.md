@@ -2,7 +2,7 @@
 
 单文件绿色版：`flash-start.exe`（约 1.1 MB），原生 Win32 + Direct2D 自绘，无 WebView / Electron。
 
-当前版本：`v0.5.0`，版本变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：`v0.5.0`（[下载 Release](https://github.com/rain-Qing/flash-start/releases/latest) · [更新日志](CHANGELOG.md)）。
 
 ## 运行
 
