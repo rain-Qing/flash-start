@@ -1,5 +1,6 @@
 use crate::discovery::{
     hotkey_label, is_modifier_vk, normalize_url_input, trim_shortcut_suffix, url_display_name,
+    DiscoverOptions,
 };
 use crate::icon::IconImage;
 use crate::layout::*;
@@ -90,6 +91,8 @@ enum Deferred {
     LaunchAndHide(usize),
     TrayMenu,
     PickFiles,
+    PickCustomFolders,
+    PathsMenu,
     Exit,
 }
 
@@ -270,6 +273,62 @@ fn run_deferred(hwnd: HWND, d: Deferred) {
                     a.invalidate();
                 }
             });
+        }
+        Deferred::PickCustomFolders => {
+            APP.with(|cell| {
+                if let Some(a) = cell.borrow_mut().as_mut() {
+                    a.suppress_deactivate = true;
+                }
+            });
+            let dirs = platform::pick_folders(hwnd);
+            APP.with(|cell| {
+                let mut b = cell.borrow_mut();
+                if let Some(a) = b.as_mut() {
+                    a.suppress_deactivate = false;
+                    if !dirs.is_empty() {
+                        a.add_custom_paths(dirs);
+                    }
+                    a.invalidate();
+                }
+            });
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+        Deferred::PathsMenu => {
+            let paths = APP.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|a| a.config.custom_paths.clone())
+                    .unwrap_or_default()
+            });
+            APP.with(|cell| {
+                if let Some(a) = cell.borrow_mut().as_mut() {
+                    a.suppress_deactivate = true;
+                }
+            });
+            let cmd = platform::show_paths_menu(hwnd, &paths);
+            let next = APP.with(|cell| {
+                let mut b = cell.borrow_mut();
+                let Some(a) = b.as_mut() else {
+                    return Deferred::None;
+                };
+                a.suppress_deactivate = false;
+                match cmd {
+                    Some(platform::PathMenuCommand::AddFolder) => Deferred::PickCustomFolders,
+                    Some(platform::PathMenuCommand::Remove(idx)) => {
+                        a.remove_custom_path(idx);
+                        Deferred::None
+                    }
+                    None => Deferred::None,
+                }
+            });
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            if !matches!(next, Deferred::None) {
+                run_deferred(hwnd, next);
+            }
         }
         Deferred::Exit => unsafe {
             let _ = DestroyWindow(hwnd);
@@ -468,9 +527,15 @@ impl App {
 
     fn trigger_rescan_update(&mut self) {
         self.scanning = true;
+        let options = DiscoverOptions {
+            include_uwp: self.config.include_uwp,
+            custom_mode: self.config.custom_mode,
+            custom_paths: self.config.custom_paths.clone(),
+        };
         let _ = self.scan_tx.send(ScanCmd::UpdateAndScan {
             manual: self.config.manual.clone(),
             aliases: self.config.aliases.clone(),
+            options,
         });
     }
 
@@ -572,9 +637,9 @@ impl App {
             }
         } else {
             self.hits.push((gear_rect(), HitAction::Back));
-            for (action, x, w) in TOOLBAR_ITEMS {
+            for (action, x, w, y) in TOOLBAR_ITEMS {
                 self.hits
-                    .push((toolbar_btn_rect(x, w), HitAction::Toolbar(action)));
+                    .push((toolbar_btn_rect(x, w, y), HitAction::Toolbar(action)));
             }
             let end = (self.manage_scroll + MANAGE_ROWS).min(self.manage_results.len());
             for pos in self.manage_scroll..end {
@@ -833,6 +898,103 @@ impl App {
         } else {
             self.set_status("修改开机启动失败（注册表写入被拒绝）");
         }
+        self.invalidate();
+    }
+
+    fn toggle_include_uwp(&mut self) {
+        self.config.include_uwp = !self.config.include_uwp;
+        self.save_config();
+        self.trigger_rescan_update();
+        if self.config.include_uwp {
+            if self.config.custom_mode {
+                self.set_status("UWP 版已开启（自定义模式下暂不读取 UWP）");
+            } else {
+                self.set_status("已开启 UWP 版发现，正在更新索引…");
+            }
+        } else {
+            self.set_status("已关闭 UWP 版发现，正在更新索引…");
+        }
+        self.invalidate();
+    }
+
+    fn toggle_custom_mode(&mut self) {
+        self.config.custom_mode = !self.config.custom_mode;
+        self.save_config();
+        self.trigger_rescan_update();
+        if self.config.custom_mode {
+            if self.config.custom_paths.is_empty() {
+                self.set_status("自定义模式已开启：请点击「路径」添加文件夹");
+            } else {
+                self.set_status("自定义模式已开启，仅扫描所选路径…");
+            }
+        } else {
+            self.set_status("已切回正常模式，正在刷新索引…");
+        }
+        self.invalidate();
+    }
+
+    fn normalize_custom_path(p: &std::path::Path) -> String {
+        let s = p.to_string_lossy().trim().to_string();
+        let trimmed = s.trim_end_matches(|c| c == '\\' || c == '/');
+        if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+            format!("{trimmed}\\")
+        } else if trimmed.is_empty() {
+            s
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn add_custom_paths(&mut self, dirs: Vec<PathBuf>) {
+        let mut added = 0usize;
+        let mut newly: Vec<String> = Vec::new();
+        for p in dirs {
+            let s = Self::normalize_custom_path(&p);
+            if s.is_empty() {
+                continue;
+            }
+            if self
+                .config
+                .custom_paths
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&s))
+            {
+                continue;
+            }
+            if !p.exists() {
+                continue;
+            }
+            self.config.custom_paths.push(s.clone());
+            newly.push(s);
+            added += 1;
+        }
+        if added > 0 {
+            self.save_config();
+            for p in newly {
+                workers::spawn_watcher_for_path(&p, self.scan_tx.clone(), self.paths.clone());
+            }
+            self.trigger_rescan_update();
+            if self.config.custom_mode {
+                self.set_status(format!("已添加 {added} 个路径，正在扫描所选路径…"));
+            } else {
+                self.set_status(format!("已添加 {added} 个路径（开启自定义模式后生效）"));
+            }
+        } else {
+            self.set_status("没有新增路径（可能已存在或已取消）");
+        }
+        self.invalidate();
+    }
+
+    fn remove_custom_path(&mut self, idx: usize) {
+        if idx >= self.config.custom_paths.len() {
+            return;
+        }
+        let removed = self.config.custom_paths.remove(idx);
+        self.save_config();
+        if self.config.custom_mode {
+            self.trigger_rescan_update();
+        }
+        self.set_status(format!("已移除路径：{removed}"));
         self.invalidate();
     }
 
@@ -1381,6 +1543,9 @@ impl App {
                             }
                             ToolbarAction::Autostart => self.toggle_autostart(),
                             ToolbarAction::Refresh => self.trigger_refresh(),
+                            ToolbarAction::IncludeUwp => self.toggle_include_uwp(),
+                            ToolbarAction::CustomMode => self.toggle_custom_mode(),
+                            ToolbarAction::CustomPaths => deferred = Deferred::PathsMenu,
                         }
                     }
                     None => {

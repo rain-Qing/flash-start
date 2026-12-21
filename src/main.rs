@@ -95,13 +95,19 @@ fn main() {
 
     let events: Arc<Mutex<Vec<workers::WorkerEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = workers::EventSink::new(hwnd, events.clone());
+    let scan_options = discovery::DiscoverOptions {
+        include_uwp: config.include_uwp,
+        custom_mode: config.custom_mode,
+        custom_paths: config.custom_paths.clone(),
+    };
     let scan_tx = workers::spawn_scanner(
         sink.clone(),
         paths.clone(),
         config.manual.clone(),
         config.aliases.clone(),
+        scan_options,
     );
-    workers::spawn_watchers(scan_tx.clone(), paths.clone());
+    workers::spawn_watchers(scan_tx.clone(), paths.clone(), &config.custom_paths);
     let icon_tx = workers::spawn_icon_worker(sink.clone(), paths.clone());
 
     let tray_ok = platform::add_tray_icon(hwnd, icon);

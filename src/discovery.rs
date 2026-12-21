@@ -835,6 +835,41 @@ pub fn normalize_url_input(input: &str) -> Option<String> {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct DiscoverOptions {
+    /// 是否纳入 UWP / 应用商店条目（默认关闭）
+    pub include_uwp: bool,
+    /// 自定义模式：只扫描 custom_paths，不读取开始菜单 / 桌面 / App Paths / UWP
+    pub custom_mode: bool,
+    pub custom_paths: Vec<String>,
+}
+
+fn discover_custom_paths(paths: &[String], out: &mut Vec<Candidate>) {
+    for raw in paths {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(s);
+        if p.is_file() {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|x| x.to_ascii_lowercase())
+                .unwrap_or_default();
+            if EXT_SHORTCUT.contains(&ext.as_str()) {
+                scan_shortcut_file(&p, Source::Custom, out);
+            }
+        } else if p.is_dir() {
+            let mut files = Vec::new();
+            walk_shortcuts(&p, 0, &mut files);
+            for f in files {
+                scan_shortcut_file(&f, Source::Custom, out);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct DiscoverResult {
     pub entries: Vec<Entry>,
@@ -845,13 +880,20 @@ pub struct DiscoverResult {
 pub fn discover_all(
     manual: &[ManualEntry],
     aliases: &HashMap<u64, String>,
+    opts: &DiscoverOptions,
 ) -> DiscoverResult {
     let mut errors = Vec::new();
     let mut candidates: Vec<Candidate> = Vec::new();
 
-    errors.extend(discover_shortcut_roots(&mut candidates));
-    discover_app_paths(&mut candidates);
-    errors.extend(discover_uwp_like(&mut candidates));
+    if opts.custom_mode {
+        discover_custom_paths(&opts.custom_paths, &mut candidates);
+    } else {
+        errors.extend(discover_shortcut_roots(&mut candidates));
+        discover_app_paths(&mut candidates);
+        if opts.include_uwp {
+            errors.extend(discover_uwp_like(&mut candidates));
+        }
+    }
 
     for m in manual {
         if let Some(c) = manual_to_candidate(m) {
@@ -882,7 +924,9 @@ pub fn discover_all(
     // WPS Office 启动器），视为同一软件的冗余入口，剔除。
     let shortcut_dirs: Vec<String> = by_key
         .iter()
-        .filter(|c| c.source != Source::AppPaths && c.source != Source::Uwp)
+        .filter(|c| {
+            !matches!(c.source, Source::AppPaths | Source::Uwp | Source::Manual)
+        })
         .filter_map(|c| c.dedup_key.strip_prefix("exe:"))
         .filter_map(|p| Path::new(p).parent().map(|d| norm_path(&d.to_string_lossy())))
         .collect();
@@ -1196,5 +1240,41 @@ mod tests {
         assert!(is_doc_or_script_target(r"C:\Program Files\Git\ReleaseNotes.html"));
         assert!(is_doc_or_script_target(r"C:\Program Files\nodejs\nodevars.bat"));
         assert!(!is_doc_or_script_target(r"C:\Program Files\Tencent\Weixin\Weixin.exe"));
+    }
+
+    #[test]
+    fn custom_mode_only_reads_custom_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "flashstart_custom_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = dir.join("MyGame.url");
+        std::fs::write(&url, "[InternetShortcut]\r\nURL=mygame://launch\r\n").unwrap();
+        // 无关文件不应被识别为快捷方式
+        std::fs::write(dir.join("readme.txt"), "hello").unwrap();
+
+        let opts = DiscoverOptions {
+            include_uwp: true,
+            custom_mode: true,
+            custom_paths: vec![dir.to_string_lossy().to_string()],
+        };
+        let res = discover_all(&[], &HashMap::new(), &opts);
+        assert_eq!(res.entries.len(), 1, "自定义模式应只包含指定路径下的快捷方式");
+        assert_eq!(res.entries[0].name, "MyGame");
+        assert_eq!(res.entries[0].source, Source::Custom);
+        assert!(matches!(
+            &res.entries[0].target,
+            LaunchTarget::File(p) if p.ends_with("MyGame.url")
+        ));
+
+        // 自定义模式关闭时，不应扫描该临时目录
+        let normal = DiscoverOptions::default();
+        let res2 = discover_all(&[], &HashMap::new(), &normal);
+        assert!(!res2.entries.iter().any(|e| e.source == Source::Custom));
+        assert!(res2.entries.iter().all(|e| e.source != Source::Uwp));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

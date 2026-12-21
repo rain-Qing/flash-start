@@ -75,6 +75,7 @@ pub enum ScanCmd {
     UpdateAndScan {
         manual: Vec<ManualEntry>,
         aliases: HashMap<u64, String>,
+        options: discovery::DiscoverOptions,
     },
     Refresh,
     Trigger,
@@ -85,9 +86,10 @@ fn do_scan(
     paths: &AppPaths,
     manual: &[ManualEntry],
     aliases: &HashMap<u64, String>,
+    options: &discovery::DiscoverOptions,
 ) {
     let t0 = Instant::now();
-    let res = discovery::discover_all(manual, aliases);
+    let res = discovery::discover_all(manual, aliases, options);
     let ms = t0.elapsed().as_millis();
     let auto_count = res.auto_count;
     let errors = res.errors;
@@ -106,6 +108,7 @@ pub fn spawn_scanner(
     paths: AppPaths,
     manual: Vec<ManualEntry>,
     aliases: HashMap<u64, String>,
+    options: discovery::DiscoverOptions,
 ) -> Sender<ScanCmd> {
     let (tx, rx) = mpsc::channel::<ScanCmd>();
     thread::Builder::new()
@@ -116,42 +119,49 @@ pub fn spawn_scanner(
             }
             let mut manual = manual;
             let mut aliases = aliases;
-            do_scan(&sink, &paths, &manual, &aliases);
+            let mut options = options;
+            do_scan(&sink, &paths, &manual, &aliases, &options);
             loop {
                 match rx.recv() {
                     Ok(ScanCmd::UpdateAndScan {
                         manual: m,
                         aliases: a,
+                        options: o,
                     }) => {
                         manual = m;
                         aliases = a;
+                        options = o;
                         // 合并等待期间到达的更新
                         while let Ok(cmd) = rx.try_recv() {
                             match cmd {
                                 ScanCmd::UpdateAndScan {
                                     manual: m2,
                                     aliases: a2,
+                                    options: o2,
                                 } => {
                                     manual = m2;
                                     aliases = a2;
+                                    options = o2;
                                 }
                                 _ => {}
                             }
                         }
-                        do_scan(&sink, &paths, &manual, &aliases);
+                        do_scan(&sink, &paths, &manual, &aliases, &options);
                     }
                     Ok(ScanCmd::Refresh) => {
                         while let Ok(cmd) = rx.try_recv() {
                             if let ScanCmd::UpdateAndScan {
                                 manual: m2,
                                 aliases: a2,
+                                options: o2,
                             } = cmd
                             {
                                 manual = m2;
                                 aliases = a2;
+                                options = o2;
                             }
                         }
-                        do_scan(&sink, &paths, &manual, &aliases);
+                        do_scan(&sink, &paths, &manual, &aliases, &options);
                     }
                     Ok(ScanCmd::Trigger) => {
                         // 650ms 防抖；期间有新的变更则继续等待
@@ -161,9 +171,11 @@ pub fn spawn_scanner(
                                 Ok(ScanCmd::UpdateAndScan {
                                     manual: m2,
                                     aliases: a2,
+                                    options: o2,
                                 }) => {
                                     manual = m2;
                                     aliases = a2;
+                                    options = o2;
                                     continue;
                                 }
                                 Ok(ScanCmd::Refresh) => break,
@@ -176,13 +188,15 @@ pub fn spawn_scanner(
                             if let ScanCmd::UpdateAndScan {
                                 manual: m2,
                                 aliases: a2,
+                                options: o2,
                             } = cmd
                             {
                                 manual = m2;
                                 aliases = a2;
+                                options = o2;
                             }
                         }
-                        do_scan(&sink, &paths, &manual, &aliases);
+                        do_scan(&sink, &paths, &manual, &aliases, &options);
                     }
                     Err(_) => break,
                 }
@@ -278,9 +292,23 @@ fn status_log(paths: &AppPaths, msg: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn spawn_watchers(tx: Sender<ScanCmd>, paths: AppPaths) {
+pub fn spawn_watcher_for_path(path: &str, tx: Sender<ScanCmd>, paths: AppPaths) {
+    let p = std::path::Path::new(path.trim());
+    if p.is_dir() {
+        spawn_dir_watcher(p.to_path_buf(), tx, paths);
+    } else if p.is_file() {
+        if let Some(parent) = p.parent() {
+            spawn_dir_watcher(parent.to_path_buf(), tx, paths);
+        }
+    }
+}
+
+pub fn spawn_watchers(tx: Sender<ScanCmd>, paths: AppPaths, custom_paths: &[String]) {
     for dir in discovery::all_scan_roots() {
         spawn_dir_watcher(dir, tx.clone(), paths.clone());
+    }
+    for p in custom_paths {
+        spawn_watcher_for_path(p, tx.clone(), paths.clone());
     }
     spawn_reg_watcher(
         HKEY_LOCAL_MACHINE,

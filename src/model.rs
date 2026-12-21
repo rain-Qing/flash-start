@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub const CONFIG_VERSION: u32 = 1;
-pub const SNAPSHOT_VERSION: u32 = 4;
+pub const SNAPSHOT_VERSION: u32 = 5;
 
 // 全局热键修饰键（与 Win32 MOD_* 一致，不含 MOD_NOREPEAT）
 pub const MOD_ALT: u32 = 0x0001;
@@ -28,6 +28,7 @@ pub enum Source {
     AppPaths,
     Uwp,
     Manual,
+    Custom,
 }
 
 impl Source {
@@ -38,6 +39,7 @@ impl Source {
             Source::AppPaths => "注册表",
             Source::Uwp => "应用商店",
             Source::Manual => "手动",
+            Source::Custom => "自定义路径",
         }
     }
 
@@ -46,7 +48,7 @@ impl Source {
             Source::Manual => 0,
             Source::UserStartMenu => 1,
             Source::CommonStartMenu => 2,
-            Source::Desktop => 3,
+            Source::Desktop | Source::Custom => 3,
             Source::AppPaths => 4,
             Source::Uwp => 5,
         }
@@ -139,6 +141,15 @@ pub struct Config {
     pub manual: Vec<ManualEntry>,
     #[serde(default)]
     pub aliases: HashMap<u64, String>,
+    /// 是否纳入 UWP / 应用商店条目（默认关闭）
+    #[serde(default)]
+    pub include_uwp: bool,
+    /// 自定义模式：开启后只扫描 custom_paths 下的快捷方式
+    #[serde(default)]
+    pub custom_mode: bool,
+    /// 自定义扫描路径（文件夹）
+    #[serde(default)]
+    pub custom_paths: Vec<String>,
 }
 
 impl Default for Config {
@@ -150,6 +161,9 @@ impl Default for Config {
             hidden_ids: Vec::new(),
             manual: Vec::new(),
             aliases: HashMap::new(),
+            include_uwp: false,
+            custom_mode: false,
+            custom_paths: Vec::new(),
         }
     }
 }
@@ -173,6 +187,26 @@ impl Config {
                 ids.insert(m.id);
             }
         }
+        // 自定义路径：去空白、去重、去掉末尾多余分隔符
+        let mut cleaned: Vec<String> = Vec::new();
+        let mut seen_paths = std::collections::HashSet::new();
+        for raw in self.custom_paths.drain(..) {
+            let trimmed = raw.trim().trim_end_matches(['\\', '/']).to_string();
+            let p = if trimmed.is_empty() {
+                raw.trim().to_string()
+            } else if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+                format!("{trimmed}\\")
+            } else {
+                trimmed
+            };
+            if p.is_empty() {
+                continue;
+            }
+            if seen_paths.insert(p.to_lowercase()) {
+                cleaned.push(p);
+            }
+        }
+        self.custom_paths = cleaned;
     }
 }
 

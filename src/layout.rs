@@ -7,9 +7,9 @@ pub const MAIN_ROWS: usize = 8;
 pub const FOOTER_TOP: f32 = 424.0;
 
 pub const MANAGE_TOOLBAR_TOP: f32 = 68.0;
-pub const MANAGE_LIST_TOP: f32 = 118.0;
+pub const MANAGE_LIST_TOP: f32 = 144.0;
 pub const MANAGE_ROW_H: f32 = 42.0;
-pub const MANAGE_ROWS: usize = 7;
+pub const MANAGE_ROWS: usize = 6;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -44,6 +44,9 @@ pub enum ToolbarAction {
     Hotkey,
     Autostart,
     Refresh,
+    IncludeUwp,
+    CustomMode,
+    CustomPaths,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,16 +67,20 @@ pub enum HitAction {
     RowButton(usize, RowAction),
 }
 
-/// 工具栏按钮：(动作, x, 宽度)，统一 y 与高度
-pub const TOOLBAR_ITEMS: [(ToolbarAction, f32, f32); 5] = [
-    (ToolbarAction::AddProgram, 16.0, 104.0),
-    (ToolbarAction::AddUrl, 128.0, 104.0),
-    (ToolbarAction::Hotkey, 240.0, 200.0),
-    (ToolbarAction::Autostart, 448.0, 100.0),
-    (ToolbarAction::Refresh, 556.0, 80.0),
+/// 工具栏按钮：(动作, x, 宽度, y)，统一高度 TOOLBAR_BTN_H（两行布局）
+pub const TOOLBAR_ITEMS: [(ToolbarAction, f32, f32, f32); 8] = [
+    // 第一行：添加与常规设置
+    (ToolbarAction::AddProgram, 16.0, 104.0, 72.0),
+    (ToolbarAction::AddUrl, 126.0, 104.0, 72.0),
+    (ToolbarAction::Hotkey, 236.0, 200.0, 72.0),
+    (ToolbarAction::Autostart, 442.0, 106.0, 72.0),
+    (ToolbarAction::Refresh, 554.0, 92.0, 72.0),
+    // 第二行：发现模式设置
+    (ToolbarAction::IncludeUwp, 16.0, 118.0, 106.0),
+    (ToolbarAction::CustomMode, 140.0, 132.0, 106.0),
+    (ToolbarAction::CustomPaths, 278.0, 150.0, 106.0),
 ];
-pub const TOOLBAR_BTN_Y: f32 = 76.0;
-pub const TOOLBAR_BTN_H: f32 = 32.0;
+pub const TOOLBAR_BTN_H: f32 = 28.0;
 
 pub fn gear_rect() -> Rect {
     Rect::new(W - 92.0, 19.0, 72.0, 30.0)
@@ -101,8 +108,8 @@ pub fn manage_row_rect(visible_pos: usize) -> Rect {
     )
 }
 
-pub fn toolbar_btn_rect(x: f32, w: f32) -> Rect {
-    Rect::new(x, TOOLBAR_BTN_Y, w, TOOLBAR_BTN_H)
+pub fn toolbar_btn_rect(x: f32, w: f32, y: f32) -> Rect {
+    Rect::new(x, y, w, TOOLBAR_BTN_H)
 }
 
 /// 管理行右侧按钮矩形，按从左到右顺序返回 (动作, 矩形)

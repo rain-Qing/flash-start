@@ -1,6 +1,6 @@
 use crate::model::LaunchTarget;
 use std::path::PathBuf;
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     BOOL, CloseHandle, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM, ERROR_ALREADY_EXISTS,
 };
@@ -9,7 +9,8 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::Win32::System::Registry::{
@@ -26,9 +27,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
 use windows::Win32::UI::Shell::{
-    ApplicationActivationManager, ShellExecuteExW, Shell_NotifyIconW, IApplicationActivationManager,
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    ApplicationActivationManager, IFileOpenDialog, ShellExecuteExW, Shell_NotifyIconW,
+    IApplicationActivationManager, FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
+    SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DestroyMenu,
@@ -53,6 +56,8 @@ pub const CMD_MANAGE: u32 = 101;
 pub const CMD_REFRESH: u32 = 102;
 pub const CMD_AUTOSTART: u32 = 103;
 pub const CMD_EXIT: u32 = 104;
+pub const CMD_PATH_ADD: u32 = 120;
+pub const CMD_PATH_REMOVE_BASE: u32 = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -61,6 +66,12 @@ pub enum TrayCommand {
     Refresh,
     ToggleAutostart,
     Exit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathMenuCommand {
+    AddFolder,
+    Remove(usize),
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -426,6 +437,58 @@ pub fn show_tray_menu(hwnd: HWND, autostart: bool) -> Option<TrayCommand> {
     }
 }
 
+/// 自定义路径管理菜单：添加文件夹 / 移除已有路径
+pub fn show_paths_menu(hwnd: HWND, paths: &[String]) -> Option<PathMenuCommand> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        let _ = AppendMenuW(menu, MF_STRING, CMD_PATH_ADD as usize, w!("添加文件夹…"));
+        if !paths.is_empty() {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            for (i, p) in paths.iter().enumerate() {
+                let mut label = format!("移除：{p}");
+                if label.chars().count() > 64 {
+                    let short: String = label.chars().take(60).collect();
+                    label = format!("{short}…");
+                }
+                let wlabel = wide(&label);
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    (CMD_PATH_REMOVE_BASE + i as u32) as usize,
+                    PCWSTR(wlabel.as_ptr()),
+                );
+            }
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let r = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let cmd = r.0 as u32;
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        if cmd == CMD_PATH_ADD {
+            Some(PathMenuCommand::AddFolder)
+        } else if cmd >= CMD_PATH_REMOVE_BASE {
+            let idx = (cmd - CMD_PATH_REMOVE_BASE) as usize;
+            if idx < paths.len() {
+                Some(PathMenuCommand::Remove(idx))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
 // ---------- 单实例 ----------
 
 pub enum InstanceCheck {
@@ -553,6 +616,49 @@ pub fn pick_files(hwnd: HWND) -> Vec<PathBuf> {
         }
         let dir = PathBuf::from(&parts[0]);
         parts[1..].iter().map(|p| dir.join(p)).collect()
+    }
+}
+
+/// 使用系统文件对话框选择文件夹（支持多选）
+pub fn pick_folders(hwnd: HWND) -> Vec<PathBuf> {
+    const CLSID_FILE_OPEN_DIALOG: GUID = GUID::from_u128(0xdc1c5a9c_e88a_4dde_a5a1_60f82a20aef7);
+    unsafe {
+        let Ok(dialog) = CoCreateInstance::<_, IFileOpenDialog>(
+            &CLSID_FILE_OPEN_DIALOG,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) else {
+            return Vec::new();
+        };
+        let opts = dialog.GetOptions().unwrap_or_default();
+        let _ = dialog.SetOptions(
+            opts | FOS_PICKFOLDERS
+                | FOS_ALLOWMULTISELECT
+                | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST,
+        );
+        let title = wide("选择自定义快捷方式文件夹");
+        let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+        if dialog.Show(hwnd).is_err() {
+            return Vec::new();
+        }
+        let Ok(items) = dialog.GetResults() else {
+            return Vec::new();
+        };
+        let count = items.GetCount().unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..count {
+            if let Ok(item) = items.GetItemAt(i) {
+                if let Ok(pw) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                    let s = pw.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pw.0 as _));
+                    if !s.is_empty() {
+                        out.push(PathBuf::from(s));
+                    }
+                }
+            }
+        }
+        out
     }
 }
 

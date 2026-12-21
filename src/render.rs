@@ -896,11 +896,16 @@ impl Renderer {
     }
 
     fn draw_manage_list(&mut self, rt: &ID2D1HwndRenderTarget, d: &PaintData) {
-        // 工具栏
-        for (action, x, w) in TOOLBAR_ITEMS {
-            let rect = toolbar_btn_rect(x, w);
+        // 工具栏（两行）
+        for (action, x, w, y) in TOOLBAR_ITEMS {
+            let rect = toolbar_btn_rect(x, w, y);
             let hovered = d.hover == Some(HitAction::Toolbar(action));
             let is_rec = action == ToolbarAction::Hotkey && d.recording_hotkey;
+            let is_on = match action {
+                ToolbarAction::IncludeUwp => d.config.include_uwp,
+                ToolbarAction::CustomMode => d.config.custom_mode,
+                _ => false,
+            };
             self.fill_round(
                 rt,
                 rect,
@@ -911,7 +916,7 @@ impl Renderer {
                 rt,
                 rect,
                 8.0,
-                if is_rec { C_ACCENT } else { C_BTN_BORDER },
+                if is_rec || is_on { C_ACCENT } else { C_BTN_BORDER },
                 1.0,
             );
             let label = match action {
@@ -940,8 +945,25 @@ impl Renderer {
                     }
                 }
                 ToolbarAction::Refresh => "刷新索引".to_string(),
+                ToolbarAction::IncludeUwp => {
+                    if d.config.include_uwp {
+                        "UWP 版: 开".to_string()
+                    } else {
+                        "UWP 版: 关".to_string()
+                    }
+                }
+                ToolbarAction::CustomMode => {
+                    if d.config.custom_mode {
+                        "自定义模式: 开".to_string()
+                    } else {
+                        "自定义模式: 关".to_string()
+                    }
+                }
+                ToolbarAction::CustomPaths => {
+                    format!("路径: {} 个", d.config.custom_paths.len())
+                }
             };
-            let color = if is_rec {
+            let color = if is_rec || is_on {
                 C_ACCENT
             } else if hovered {
                 C_TEXT
@@ -950,6 +972,19 @@ impl Renderer {
             };
             self.draw_text(rt, &label, &self.formats.button, rect, color, None);
         }
+        let scan_hint = if d.config.custom_mode {
+            "仅读取所选路径下的快捷方式"
+        } else {
+            "点击「路径」管理自定义文件夹"
+        };
+        self.draw_text(
+            rt,
+            scan_hint,
+            &self.formats.small,
+            Rect::new(438.0, 106.0, 226.0, 28.0),
+            C_TEXT_MUTED,
+            Some(&self.formats.ellipsis_small),
+        );
         self.fill_rect(rt, 0.0, MANAGE_LIST_TOP - 6.0, W, 1.0, C_DIVIDER);
 
         if d.manage_results.is_empty() {
