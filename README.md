@@ -2,7 +2,7 @@
 
 单文件绿色版：`flash-start.exe`（约 1.1 MB），原生 Win32 + Direct2D 自绘，无 WebView / Electron。
 
-当前版本：`v0.6.1`（[下载 Release](https://github.com/rain-Qing/flash-start/releases/latest) · [更新日志](CHANGELOG.md)）。
+当前版本：`v0.6.2`（[下载 Release](https://github.com/rain-Qing/flash-start/releases/latest) · [更新日志](CHANGELOG.md)）。
 
 ## 运行
 
@@ -18,7 +18,8 @@
 | 鼠标单击呼出 | 在管理页「呼出」中单击鼠标中键 / 右键 / 侧键 1 / 侧键 2，可改为仅在桌面生效的鼠标单击呼出（旧版双击配置仍兼容） |
 | 直接输入 | 按名称、全拼、逐字首字母或英文词首匹配，如 `wx`、`weixin`、`vsc` |
 | 中文输入 | 支持系统输入法（微软拼音）直接输入汉字 |
-| `1`–`9` | 立即启动当前结果列表的第 1–9 项 |
+| `1`–`9` | 直接输入到搜索框（可搜索含数字的名称，如 `360`、`7zip`） |
+| `Ctrl` + `1`–`9` | 立即启动当前结果列表的第 1–9 项（小键盘数字同样支持） |
 | `↑` / `↓`、`PgUp` / `PgDn`、`Home` / `End` | 移动选择 |
 | `Enter` | 启动选中项（管理页中为隐藏 / 恢复） |
 | 鼠标单击 | 启动对应行；窗口失去焦点、点击窗口外或切换到其他程序时自动收起（保留托盘图标） |

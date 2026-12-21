@@ -60,6 +60,7 @@ const VK_Z: u32 = 0x5A;
 const VK_LWIN: u32 = 0x5B;
 const VK_RWIN: u32 = 0x5C;
 const VK_NUMPAD0: u32 = 0x60;
+const VK_NUMPAD1: u32 = 0x61;
 const VK_NUMPAD9: u32 = 0x69;
 const VK_F5: u32 = 0x74;
 const VK_F24: u32 = 0x87;
@@ -148,7 +149,6 @@ pub struct App {
     scan_tx: Sender<ScanCmd>,
     events: Arc<Mutex<Vec<WorkerEvent>>>,
     sink: EventSink,
-    suppress_digit_chars: u8,
 }
 
 thread_local! {
@@ -448,7 +448,6 @@ impl App {
             scan_tx,
             events,
             sink,
-            suppress_digit_chars: 0,
         });
         app.rebuild_base();
         app.refresh_lists(true);
@@ -458,7 +457,6 @@ impl App {
     pub fn prepare_show(&mut self, manage: bool) {
         self.visible = true;
         self.suppress_deactivate = false;
-        self.suppress_digit_chars = 0;
         if self.recording_hotkey {
             self.cancel_recording(false);
         }
@@ -2054,10 +2052,9 @@ impl App {
                         // Ctrl+= 留给系统/输入法
                     }
                     VK_OEM_MINUS if ctrl => {}
-                    VK_1..=VK_9 if self.view == View::Main && !ctrl && !alt => {
+                    VK_1..=VK_9 if self.view == View::Main && ctrl && !alt => {
                         if self.edit.is_none() {
-                            // 数字键作为快速启动；吞掉随后产生的 WM_CHAR
-                            self.suppress_digit_chars = self.suppress_digit_chars.saturating_add(1);
+                            // 数字键直接输入到搜索框，使用 Ctrl+1–9 快速启动
                             let idx = (vk - VK_0 - 1) as usize;
                             if let Some(&ei) = self.results.get(idx) {
                                 self.selected = idx;
@@ -2065,15 +2062,12 @@ impl App {
                             }
                         }
                     }
-                    VK_NUMPAD0..=VK_NUMPAD9 if self.view == View::Main && !ctrl && !alt => {
+                    VK_NUMPAD1..=VK_NUMPAD9 if self.view == View::Main && ctrl && !alt => {
                         if self.edit.is_none() {
-                            self.suppress_digit_chars = self.suppress_digit_chars.saturating_add(1);
-                            if vk > VK_NUMPAD0 {
-                                let idx = (vk - VK_NUMPAD0 - 1) as usize;
-                                if let Some(&ei) = self.results.get(idx) {
-                                    self.selected = idx;
-                                    deferred = Deferred::LaunchAndHide(ei as usize);
-                                }
+                            let idx = (vk - VK_NUMPAD0 - 1) as usize;
+                            if let Some(&ei) = self.results.get(idx) {
+                                self.selected = idx;
+                                deferred = Deferred::LaunchAndHide(ei as usize);
                             }
                         }
                     }
@@ -2091,10 +2085,6 @@ impl App {
                 }
                 let ch = char::from_u32(code).unwrap_or('\0');
                 if ch == '\0' {
-                    return (LRESULT(0), Deferred::None);
-                }
-                if '1' <= ch && ch <= '9' && self.suppress_digit_chars > 0 {
-                    self.suppress_digit_chars -= 1;
                     return (LRESULT(0), Deferred::None);
                 }
                 if Self::ctrl_down() || Self::alt_down() {

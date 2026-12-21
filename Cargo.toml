@@ -1,6 +1,6 @@
 [package]
 name = "flash-start"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 description = "轻量快速的 Windows 快速启动器"
 license = "MIT"
