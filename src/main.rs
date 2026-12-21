@@ -114,8 +114,12 @@ fn main() {
     let mouse_hook_ok = platform::install_mouse_hook(hwnd);
     let hotkey_ok = match config.trigger {
         TriggerConfig::Hotkey(h) => platform::register_hotkey(hwnd, h.mods, h.vk),
+        TriggerConfig::Click(btn) => {
+            platform::set_mouse_trigger(Some(btn), false);
+            true
+        }
         TriggerConfig::DoubleClick(btn) => {
-            platform::set_mouse_trigger(Some(btn));
+            platform::set_mouse_trigger(Some(btn), true);
             true
         }
     };

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
 pub const SNAPSHOT_VERSION: u32 = 5;
 
 // 全局热键修饰键（与 Win32 MOD_* 一致，不含 MOD_NOREPEAT）
@@ -14,6 +14,7 @@ pub const MOD_SHIFT: u32 = 0x0004;
 pub const MOD_WIN: u32 = 0x0008;
 
 pub const VK_SPACE: u32 = 0x20;
+pub const VK_BACKTICK: u32 = 0xC0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum View {
@@ -110,8 +111,8 @@ pub struct HotkeyConfig {
 impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
-            mods: MOD_CONTROL | MOD_ALT,
-            vk: VK_SPACE,
+            mods: MOD_ALT,
+            vk: VK_BACKTICK,
         }
     }
 }
@@ -156,16 +157,18 @@ impl MouseButton {
     }
 }
 
-/// 快捷呼出方式：全局热键，或双击鼠标按键（默认双击中键）
+/// 快捷呼出方式：全局热键、单击鼠标按键（桌面），或旧版双击鼠标按键（桌面）。
+/// 默认是全局热键 `Alt + \``。
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum TriggerConfig {
     Hotkey(HotkeyConfig),
+    Click(MouseButton),
     DoubleClick(MouseButton),
 }
 
 impl Default for TriggerConfig {
     fn default() -> Self {
-        Self::DoubleClick(MouseButton::Middle)
+        Self::Hotkey(HotkeyConfig::default())
     }
 }
 
@@ -173,6 +176,7 @@ impl TriggerConfig {
     pub fn label(&self) -> String {
         match self {
             TriggerConfig::Hotkey(h) => crate::discovery::hotkey_label(h.mods, h.vk),
+            TriggerConfig::Click(b) => format!("单击{}", b.label()),
             TriggerConfig::DoubleClick(b) => format!("双击{}", b.label()),
         }
     }
@@ -270,6 +274,16 @@ impl Default for Config {
 
 impl Config {
     pub fn sanitize(&mut self) {
+        // v2：默认呼出方式由“桌面双击鼠标中键”改为全局热键 Alt + `。
+        // 仅迁移仍在使用旧默认值的配置，用户自定义的呼出方式保持不变。
+        if self.version < 2 {
+            if self.trigger == TriggerConfig::DoubleClick(MouseButton::Middle) {
+                let h = HotkeyConfig::default();
+                self.hotkey = h;
+                self.trigger = TriggerConfig::Hotkey(h);
+            }
+            self.version = CONFIG_VERSION;
+        }
         if self.version == 0 {
             self.version = CONFIG_VERSION;
         }
@@ -401,5 +415,58 @@ pub fn log_line(paths: &AppPaths, msg: &str) {
         .open(&paths.log_file)
     {
         let _ = writeln!(f, "[{}] {}", now_unix(), msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_trigger_is_alt_backtick() {
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.trigger,
+            TriggerConfig::Hotkey(HotkeyConfig {
+                mods: MOD_ALT,
+                vk: VK_BACKTICK
+            })
+        );
+        assert_eq!(cfg.trigger.label(), "Alt + `");
+    }
+
+    #[test]
+    fn legacy_default_mouse_trigger_migrates_to_hotkey() {
+        let legacy = r#"{
+            "version": 1,
+            "hotkey": {"mods": 3, "vk": 32},
+            "trigger": {"DoubleClick": "Middle"},
+            "autostart": true
+        }"#;
+        let mut cfg: Config = serde_json::from_str(legacy).unwrap();
+        cfg.sanitize();
+        assert_eq!(cfg.version, CONFIG_VERSION);
+        assert_eq!(
+            cfg.trigger,
+            TriggerConfig::Hotkey(HotkeyConfig {
+                mods: MOD_ALT,
+                vk: VK_BACKTICK
+            })
+        );
+        assert_eq!(cfg.hotkey, HotkeyConfig::default());
+    }
+
+    #[test]
+    fn custom_trigger_is_preserved_on_migration() {
+        let legacy = r#"{
+            "version": 1,
+            "hotkey": {"mods": 3, "vk": 32},
+            "trigger": {"Click": "Back"},
+            "autostart": true
+        }"#;
+        let mut cfg: Config = serde_json::from_str(legacy).unwrap();
+        cfg.sanitize();
+        assert_eq!(cfg.trigger, TriggerConfig::Click(MouseButton::Back));
+        assert_eq!(cfg.trigger.label(), "单击侧键 1");
     }
 }

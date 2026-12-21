@@ -766,7 +766,7 @@ impl Renderer {
             let hint = if d.rec_mods != 0 {
                 format!("{} + …", mods_label(d.rec_mods))
             } else {
-                "按组合键或双击鼠标键".to_string()
+                "按组合键或单击鼠标键".to_string()
             };
             self.draw_text(
                 rt,

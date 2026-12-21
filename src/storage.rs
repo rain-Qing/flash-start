@@ -7,7 +7,11 @@ pub fn load_config(paths: &AppPaths) -> (Config, bool) {
     match std::fs::read(&paths.config_file) {
         Ok(bytes) => match serde_json::from_slice::<Config>(&bytes) {
             Ok(mut cfg) => {
+                let old_version = cfg.version;
                 cfg.sanitize();
+                if old_version != cfg.version {
+                    let _ = save_config(paths, &cfg);
+                }
                 (cfg, false)
             }
             Err(e) => {

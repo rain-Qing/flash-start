@@ -21,10 +21,10 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
     CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR, HIMC, IME_COMPOSITION_STRING,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, GetClientRect, KillTimer, LoadCursorW, PostQuitMessage,
-    SetCursor, SetForegroundWindow, SetTimer, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    SetCursor, SetForegroundWindow, SetTimer, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const TIMER_CARET: usize = 1;
 pub const TIMER_REFRESH: usize = 2;
+pub const TIMER_FOCUS: usize = 3;
 
 const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
 const WM_IME_COMPOSITION: u32 = 0x010F;
@@ -127,8 +128,6 @@ pub struct App {
     edit: Option<EditState>,
     recording_hotkey: bool,
     rec_mods: u32,
-    rec_mouse_btn: u8,
-    rec_mouse_ms: Option<Instant>,
     mouse_hook_ok: bool,
     sidebar_drag: bool,
     sidebar_hover: Option<usize>,
@@ -429,8 +428,6 @@ impl App {
             edit: None,
             recording_hotkey: false,
             rec_mods: 0,
-            rec_mouse_btn: 0,
-            rec_mouse_ms: None,
             mouse_hook_ok,
             sidebar_drag: false,
             sidebar_hover: None,
@@ -493,6 +490,7 @@ impl App {
         self.caret_on = true;
         unsafe {
             SetTimer(self.hwnd, TIMER_CARET, 530, None);
+            SetTimer(self.hwnd, TIMER_FOCUS, 100, None);
         }
         self.invalidate();
     }
@@ -519,6 +517,7 @@ impl App {
         }
         unsafe {
             KillTimer(self.hwnd, TIMER_CARET);
+            KillTimer(self.hwnd, TIMER_FOCUS);
         }
     }
 
@@ -931,26 +930,29 @@ impl App {
         self.edit = None;
         self.composition.clear();
         self.rec_mods = 0;
-        self.rec_mouse_btn = 0;
-        self.rec_mouse_ms = None;
         self.recording_hotkey = true;
         self.caret_on = false;
         // 录制期间停用当前呼出方式，避免误触发
         platform::unregister_hotkey(self.hwnd);
-        platform::set_mouse_trigger(None);
-        self.set_status("按下组合键，或双击鼠标中键/侧键，Esc 取消");
+        platform::set_mouse_trigger(None, false);
+        self.set_status("按下组合键，或单击鼠标中键/侧键，Esc 取消");
         self.invalidate();
     }
 
     fn apply_trigger_registration(&mut self, trigger: TriggerConfig) {
         match trigger {
             TriggerConfig::Hotkey(h) => {
-                platform::set_mouse_trigger(None);
+                platform::set_mouse_trigger(None, false);
                 self.hotkey_ok = platform::register_hotkey(self.hwnd, h.mods, h.vk);
+            }
+            TriggerConfig::Click(b) => {
+                platform::unregister_hotkey(self.hwnd);
+                platform::set_mouse_trigger(Some(b), false);
+                self.hotkey_ok = true;
             }
             TriggerConfig::DoubleClick(b) => {
                 platform::unregister_hotkey(self.hwnd);
-                platform::set_mouse_trigger(Some(b));
+                platform::set_mouse_trigger(Some(b), true);
                 self.hotkey_ok = true;
             }
         }
@@ -962,8 +964,6 @@ impl App {
         }
         self.recording_hotkey = false;
         self.rec_mods = 0;
-        self.rec_mouse_btn = 0;
-        self.rec_mouse_ms = None;
         self.apply_trigger_registration(self.config.trigger);
         self.caret_on = true;
         if show_status {
@@ -974,14 +974,12 @@ impl App {
 
     fn apply_new_hotkey(&mut self, mods: u32, vk: u32) {
         if platform::register_hotkey(self.hwnd, mods, vk) {
-            platform::set_mouse_trigger(None);
+            platform::set_mouse_trigger(None, false);
             self.config.hotkey = HotkeyConfig { mods, vk };
             self.config.trigger = TriggerConfig::Hotkey(self.config.hotkey);
             self.save_config();
             self.recording_hotkey = false;
             self.rec_mods = 0;
-            self.rec_mouse_btn = 0;
-            self.rec_mouse_ms = None;
             self.hotkey_ok = true;
             self.caret_on = true;
             let label = hotkey_label(mods, vk);
@@ -989,8 +987,6 @@ impl App {
         } else {
             self.recording_hotkey = false;
             self.rec_mods = 0;
-            self.rec_mouse_btn = 0;
-            self.rec_mouse_ms = None;
             self.caret_on = true;
             self.apply_trigger_registration(self.config.trigger);
             self.set_status("该组合键已被系统或其他程序占用，请换一个");
@@ -1005,41 +1001,21 @@ impl App {
             return;
         }
         platform::unregister_hotkey(self.hwnd);
-        platform::set_mouse_trigger(Some(button));
-        self.config.trigger = TriggerConfig::DoubleClick(button);
+        platform::set_mouse_trigger(Some(button), false);
+        self.config.trigger = TriggerConfig::Click(button);
         self.save_config();
         self.recording_hotkey = false;
         self.rec_mods = 0;
-        self.rec_mouse_btn = 0;
-        self.rec_mouse_ms = None;
         self.hotkey_ok = true;
         self.caret_on = true;
-        self.set_status(format!("呼出方式已更新为：双击{}", button.label()));
+        self.set_status(format!("呼出方式已更新为：单击{}", button.label()));
         self.invalidate();
     }
 
     fn record_mouse_click(&mut self, button: u8) {
-        let interval = unsafe { GetDoubleClickTime().max(150) } as u64;
-        let now = Instant::now();
-        if self.rec_mouse_btn == button {
-            if let Some(t) = self.rec_mouse_ms {
-                if now.duration_since(t).as_millis() as u64 <= interval {
-                    self.rec_mouse_btn = 0;
-                    self.rec_mouse_ms = None;
-                    if let Some(b) = MouseButton::from_code(button) {
-                        self.apply_new_mouse_trigger(b);
-                    }
-                    return;
-                }
-            }
+        if let Some(b) = MouseButton::from_code(button) {
+            self.apply_new_mouse_trigger(b);
         }
-        self.rec_mouse_btn = button;
-        self.rec_mouse_ms = Some(now);
-        let name = MouseButton::from_code(button)
-            .map(|b| b.label())
-            .unwrap_or("鼠标键");
-        self.set_status(format!("再次双击{}确认（Esc 取消）", name));
-        self.invalidate();
     }
 
     fn jump_to_letter(&mut self, idx: usize) {
@@ -1755,6 +1731,10 @@ impl App {
                     }
                 } else if wparam.0 == TIMER_REFRESH {
                     let _ = self.scan_tx.send(ScanCmd::Refresh);
+                } else if wparam.0 == TIMER_FOCUS {
+                    if self.visible && !self.suppress_deactivate && !platform::is_foreground(self.hwnd) {
+                        deferred = Deferred::Hide;
+                    }
                 }
             }
             WM_MOUSEMOVE => {
@@ -2199,6 +2179,11 @@ impl App {
                     deferred = Deferred::Hide;
                 }
             }
+            WM_ACTIVATEAPP => {
+                if wparam.0 == 0 && self.visible && !self.suppress_deactivate {
+                    deferred = Deferred::Hide;
+                }
+            }
             WM_HOTKEY => {
                 if (wparam.0 & 0xFFFF) as i32 == platform::HOTKEY_ID {
                     if !self.recording_hotkey {
@@ -2250,7 +2235,11 @@ impl App {
                 }
                 result = LRESULT(1);
             }
-            WM_KILLFOCUS => {}
+            WM_KILLFOCUS => {
+                if self.visible && !self.suppress_deactivate {
+                    deferred = Deferred::Hide;
+                }
+            }
             WM_CLOSE => {
                 if self.exiting {
                     unsafe {
@@ -2263,6 +2252,7 @@ impl App {
             WM_DESTROY => {
                 unsafe {
                     KillTimer(hwnd, TIMER_CARET);
+                    KillTimer(hwnd, TIMER_FOCUS);
                     KillTimer(hwnd, TIMER_REFRESH);
                     platform::remove_tray_icon(hwnd);
                     platform::uninstall_mouse_hook();

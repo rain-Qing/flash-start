@@ -1,6 +1,6 @@
 use crate::model::{APP_VERSION, LaunchTarget, MouseButton};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use windows::core::{w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     BOOL, CloseHandle, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -363,6 +363,10 @@ pub fn hide_main_window(hwnd: HWND) {
     }
 }
 
+pub fn is_foreground(hwnd: HWND) -> bool {
+    unsafe { GetForegroundWindow() == hwnd }
+}
+
 pub fn register_hotkey(hwnd: HWND, mods: u32, vk: u32) -> bool {
     unsafe {
         RegisterHotKey(
@@ -386,6 +390,7 @@ pub fn unregister_hotkey(hwnd: HWND) {
 static MOUSE_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
 static MOUSE_HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static MOUSE_TRIGGER_BTN: AtomicU8 = AtomicU8::new(0);
+static MOUSE_TRIGGER_DOUBLE: AtomicBool = AtomicBool::new(false);
 static MOUSE_LAST_BTN: AtomicU8 = AtomicU8::new(0);
 static MOUSE_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -409,13 +414,30 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                 0u8
             };
             if clicked != 0 && clicked == want {
-                let now = GetTickCount64();
-                let last = MOUSE_LAST_MS.load(Ordering::Relaxed);
-                let last_btn = MOUSE_LAST_BTN.load(Ordering::Relaxed);
-                let interval = GetDoubleClickTime().max(150) as u64;
-                if last_btn == clicked && now.saturating_sub(last) <= interval {
+                // 仅在桌面为前台时响应并吞掉触发点击，避免同时弹出桌面右键菜单等副作用
+                if !is_desktop_foreground() {
                     MOUSE_LAST_BTN.store(0, Ordering::Relaxed);
                     MOUSE_LAST_MS.store(0, Ordering::Relaxed);
+                    return CallNextHookEx(None, code, wparam, lparam);
+                }
+                let double_click = MOUSE_TRIGGER_DOUBLE.load(Ordering::Relaxed);
+                let mut trigger = !double_click;
+                if double_click {
+                    let now = GetTickCount64();
+                    let last = MOUSE_LAST_MS.load(Ordering::Relaxed);
+                    let last_btn = MOUSE_LAST_BTN.load(Ordering::Relaxed);
+                    let interval = GetDoubleClickTime().max(150) as u64;
+                    if last_btn == clicked && now.saturating_sub(last) <= interval {
+                        trigger = true;
+                    }
+                    MOUSE_LAST_BTN.store(0, Ordering::Relaxed);
+                    MOUSE_LAST_MS.store(0, Ordering::Relaxed);
+                    if !trigger {
+                        MOUSE_LAST_BTN.store(clicked, Ordering::Relaxed);
+                        MOUSE_LAST_MS.store(now, Ordering::Relaxed);
+                    }
+                }
+                if trigger {
                     let h = MOUSE_HOOK_HWND.load(Ordering::Relaxed);
                     if h != 0 {
                         let _ = PostMessageW(
@@ -425,9 +447,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                             LPARAM(0),
                         );
                     }
-                } else {
-                    MOUSE_LAST_BTN.store(clicked, Ordering::Relaxed);
-                    MOUSE_LAST_MS.store(now, Ordering::Relaxed);
+                    return LRESULT(1);
                 }
             }
         }
@@ -460,9 +480,10 @@ pub fn uninstall_mouse_hook() {
     }
 }
 
-/// 设置触发按键；None 表示禁用鼠标呼出
-pub fn set_mouse_trigger(button: Option<MouseButton>) {
+/// 设置触发按键；None 表示禁用鼠标呼出。`double_click` 仅用于兼容旧配置。
+pub fn set_mouse_trigger(button: Option<MouseButton>, double_click: bool) {
     MOUSE_TRIGGER_BTN.store(button.map(|b| b.code()).unwrap_or(0), Ordering::Relaxed);
+    MOUSE_TRIGGER_DOUBLE.store(double_click, Ordering::Relaxed);
     MOUSE_LAST_BTN.store(0, Ordering::Relaxed);
     MOUSE_LAST_MS.store(0, Ordering::Relaxed);
 }
