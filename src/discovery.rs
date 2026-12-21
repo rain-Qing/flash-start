@@ -3,6 +3,7 @@ use crate::model::{
     MOD_CONTROL, MOD_SHIFT, MOD_WIN,
 };
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use windows::core::{Interface, GUID, PCWSTR, PWSTR};
 use windows::Win32::System::Com::{
@@ -71,6 +72,202 @@ struct Candidate {
 }
 
 const EXT_SHORTCUT: &[&str] = &["lnk", "url", "appref-ms"];
+
+/// 规范化路径用于去重：去引号、统一分隔符、去掉 `\\?\` 前缀、转小写。
+fn norm_path(p: &str) -> String {
+    let s = p.trim().trim_matches('"').replace('/', "\\");
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.to_ascii_lowercase()
+}
+
+/// 读取 PE 可选头中的 Subsystem：2 = Windows GUI，3 = Windows 控制台。
+fn pe_subsystem(path: &str) -> Option<u16> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut dos = [0u8; 64];
+    f.read_exact(&mut dos).ok()?;
+    if &dos[0..2] != b"MZ" {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes([dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f]]) as u64;
+    if e_lfanew < 64 || e_lfanew > 64 * 1024 * 1024 {
+        return None;
+    }
+    f.seek(SeekFrom::Start(e_lfanew)).ok()?;
+    let mut hdr = [0u8; 96];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != b"PE\0\0" {
+        return None;
+    }
+    // PE 签名(4) + COFF 文件头(20) + 可选头偏移 68 处的 Subsystem(2)
+    Some(u16::from_le_bytes([hdr[92], hdr[93]]))
+}
+
+fn is_console_exe(path: &str) -> bool {
+    pe_subsystem(path) == Some(3)
+}
+
+fn windows_dir_lower() -> String {
+    std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .unwrap_or_else(|_| r"C:\Windows".to_string())
+        .trim()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+fn is_under_windows_dir(path: &str) -> bool {
+    let n = norm_path(path);
+    let w = windows_dir_lower();
+    n == w || n.starts_with(&format!("{w}\\"))
+}
+
+fn is_legacy_system_path(path: &str) -> bool {
+    let n = norm_path(path);
+    n.contains(r"\common files\microsoft shared\ink\")
+        || n.contains(r"\windows mail\")
+        || n.contains(r"\internet explorer\")
+}
+
+/// Windows 目录里仍值得保留的常用系统小工具（其余系统管理工具一律过滤）。
+fn is_friendly_windows_tool(exe_base_lower: &str) -> bool {
+    matches!(
+        exe_base_lower,
+        "notepad.exe"
+            | "win32calc.exe"
+            | "calc.exe"
+            | "mspaint.exe"
+            | "snippingtool.exe"
+            | "wordpad.exe"
+            | "write.exe"
+            | "explorer.exe"
+    )
+}
+
+fn name_has_cjk(s: &str) -> bool {
+    s.chars().any(|c| {
+        ('\u{3400}'..='\u{9fff}').contains(&c) || ('\u{f900}'..='\u{faff}').contains(&c)
+    })
+}
+
+const UNWANTED_NAME_PARTS: &[&str] = &[
+    // 卸载 / 更新 / 修复
+    "uninstall", "unins", "卸载", "更新程序", "升级程序", "updater", "check for update",
+    "check for updates", "software update",
+    // 帮助 / 文档 / 网站
+    "帮助", "手册", "说明书", "使用说明", "help", "manual", "readme", "release notes",
+    "faqs", "faq", "website", "get involved", "documentation", "module docs",
+    // 命令行 / 终端
+    "command prompt", "命令提示符", "命令行", "powershell", "git cmd", "git bash",
+    "node.js command prompt", "install additional tools", "terminal", "终端",
+    // 配置 / 管理工具
+    "配置工具", "管理工具", "administrative tools", "windows 管理工具",
+    "registry editor", "注册表", "server manager", "服务器管理器", "event viewer",
+    "事件查看器", "task scheduler", "任务计划程序", "system configuration", "系统配置",
+    "system information", "系统信息", "resource monitor", "资源监视器",
+    "performance monitor", "性能监视器", "computer management", "计算机管理",
+    "component services", "组件服务", "disk cleanup", "磁盘清理", "odbc",
+    "print management", "打印管理", "iscsi", "fax service manager", "传真服务管理器",
+    "security configuration", "本地安全策略", "windows defender firewall",
+    "windows server backup", "windows server 备份", "服务器备份", "recoverydrive",
+    "恢复驱动器", "memory diagnostics", "内存诊断", "remote desktop", "远程桌面",
+    "magnify", "放大镜", "narrator", "讲述人", "on-screen keyboard", "屏幕键盘",
+    "internet explorer", "math input panel", "xps viewer", "steps recorder",
+    "character map", "speech recognition", "windows 语音识别", "windows 传真和扫描",
+    "windows fax and scan", "host controller utility",
+];
+
+fn is_unwanted_name(name: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    if n.is_empty() {
+        return true;
+    }
+    UNWANTED_NAME_PARTS.iter().any(|p| n.contains(p))
+}
+
+fn is_doc_or_script_target(target: &str) -> bool {
+    let n = norm_path(target);
+    const BAD_EXTS: &[&str] = &[
+        ".msc", ".cpl", ".html", ".htm", ".chm", ".pdf", ".txt", ".md", ".url", ".bat",
+        ".cmd", ".ps1", ".vbs", ".js", ".ico", ".png", ".jpg",
+    ];
+    BAD_EXTS.iter().any(|e| n.ends_with(e))
+}
+
+/// 判断一个文件快捷方式的目标是否属于“不需要快速启动”的条目。
+fn shortcut_target_rejected(target: &str, args: &str) -> bool {
+    let t = target.trim().trim_matches('"');
+    if t.is_empty() {
+        return false;
+    }
+    let tl = norm_path(t);
+    if is_doc_or_script_target(t) {
+        return true;
+    }
+    let base = Path::new(t)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let al = args.to_ascii_lowercase();
+    if base == "explorer.exe"
+        && (al.contains("http://") || al.contains("https://") || al.contains(".url"))
+    {
+        return true;
+    }
+    if tl.ends_with(".exe") {
+        if base == "control.exe" || base == "iexplore.exe" {
+            return true;
+        }
+        if base.starts_with("unins") || base.contains("uninstall") {
+            return true;
+        }
+        if is_console_exe(t) {
+            return true;
+        }
+        if is_under_windows_dir(t) && !is_friendly_windows_tool(&base) {
+            return true;
+        }
+        if is_legacy_system_path(t) {
+            return true;
+        }
+    }
+    false
+}
+
+/// App Paths 仅作为补充来源：只要图形界面主程序，且排除组件/命令行/系统工具。
+fn app_path_candidate_allowed(exe: &str) -> bool {
+    let base = Path::new(exe)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if base.is_empty() || is_unwanted_name(&base) || is_doc_or_script_target(exe) {
+        return false;
+    }
+    const BLOCKED: &[&str] = &[
+        "control.exe", "iexplore.exe", "wab.exe", "wabmig.exe", "mip.exe", "tabtip.exe",
+        "licensemanagershellext.exe", "qtwebengineprocess.exe", "bz.exe",
+    ];
+    if BLOCKED.contains(&base.as_str()) {
+        return false;
+    }
+    const HELPER_MARKERS: &[&str] = &[
+        "helper", "shellext", "webengine", "file-dialog", "crash", "updater", "update",
+        "unins", "uninstall", "setup", "install", "service", "daemon",
+    ];
+    if HELPER_MARKERS.iter().any(|m| base.contains(m)) {
+        return false;
+    }
+    if is_under_windows_dir(exe) || is_legacy_system_path(exe) {
+        return false;
+    }
+    pe_subsystem(exe) == Some(2)
+}
+
+const SHELL_LINK_NAMES: &[&str] = &[
+    "computer", "this pc", "此电脑", "control panel", "控制面板", "file explorer",
+    "文件资源管理器", "run", "运行",
+];
 
 fn walk_shortcuts(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > 8 {
@@ -172,13 +369,41 @@ fn scan_shortcut_file(path: &Path, source: Source, out: &mut Vec<Candidate>) {
             let (target, args) = unsafe { resolve_lnk(path) };
             let t = target.trim().trim_matches('"').to_string();
             let a = args.trim().to_string();
-            let (dedup_key, available) = if !t.is_empty() {
-                let p = Path::new(&t);
-                let exists = p.exists() || t.to_ascii_lowercase().contains("windows\\");
-                let key = format!("file:{}|{}", t.to_ascii_lowercase(), a.to_ascii_lowercase());
-                (key, exists)
+            if is_unwanted_name(&name) {
+                return;
+            }
+            if t.is_empty() {
+                // 控制面板/文件资源管理器/运行等壳快捷方式目标为空：交给 AppsFolder 提供本地化条目
+                let nl = name.to_lowercase();
+                if SHELL_LINK_NAMES.contains(&nl.as_str()) {
+                    return;
+                }
+                out.push(Candidate {
+                    dedup_key: format!("lnk:{}", norm_path(&path_str)),
+                    name,
+                    target: LaunchTarget::File(path_str.clone()),
+                    icon_source: path_str,
+                    source,
+                    manual: false,
+                    available: true,
+                });
+                return;
+            }
+            if shortcut_target_rejected(&t, &a) {
+                return;
+            }
+            let p = Path::new(&t);
+            let available = p.exists();
+            let tl = norm_path(&t);
+            // 同一可执行文件视为同一应用：忽略不同位置快捷方式的参数差异（如 --scene=desktop/startmenu）
+            let dedup_key = if tl.ends_with(".exe") {
+                format!("exe:{}", tl)
             } else {
-                (format!("lnk:{}", path_str.to_ascii_lowercase()), true)
+                format!(
+                    "file:{}|{}",
+                    tl,
+                    a.to_ascii_lowercase()
+                )
             };
             out.push(Candidate {
                 dedup_key,
@@ -192,13 +417,21 @@ fn scan_shortcut_file(path: &Path, source: Source, out: &mut Vec<Candidate>) {
         }
         "url" => {
             let url = parse_url_file(path);
-            let key = if url.is_empty() {
-                format!("urlfile:{}", path_str.to_ascii_lowercase())
-            } else {
-                format!("url:{}", url.to_ascii_lowercase())
-            };
+            let url = url.trim();
+            if url.is_empty() || is_unwanted_name(&name) {
+                return;
+            }
+            let ul = url.to_ascii_lowercase();
+            // 开始菜单/桌面的网页文档型 .url 不进入启动列表；保留自定义协议（如游戏启动器）
+            if ul.starts_with("http://")
+                || ul.starts_with("https://")
+                || ul.starts_with("mailto:")
+                || ul.starts_with("ftp://")
+            {
+                return;
+            }
             out.push(Candidate {
-                dedup_key: key,
+                dedup_key: format!("url:{}", ul),
                 name,
                 target: LaunchTarget::File(path_str.clone()),
                 icon_source: path_str,
@@ -208,8 +441,11 @@ fn scan_shortcut_file(path: &Path, source: Source, out: &mut Vec<Candidate>) {
             });
         }
         "appref-ms" => {
+            if is_unwanted_name(&name) {
+                return;
+            }
             out.push(Candidate {
-                dedup_key: format!("appref:{}", path_str.to_ascii_lowercase()),
+                dedup_key: format!("appref:{}", norm_path(&path_str)),
                 name,
                 target: LaunchTarget::File(path_str.clone()),
                 icon_source: path_str,
@@ -361,7 +597,10 @@ unsafe fn enum_app_paths(root: HKEY, subkey: &str, out: &mut Vec<Candidate>) {
         if RegOpenKeyExW(hkey, PCWSTR(wname.as_ptr()), 0, KEY_READ, &mut sub).is_ok() {
             if let Some(val) = query_default_value(sub) {
                 let exe = clean_exe_value(&val);
-                if !exe.is_empty() && exe.to_ascii_lowercase().ends_with(".exe") {
+                if !exe.is_empty()
+                    && exe.to_ascii_lowercase().ends_with(".exe")
+                    && app_path_candidate_allowed(&exe)
+                {
                     let p = Path::new(&exe);
                     if p.is_file() {
                         let stem = p
@@ -370,7 +609,7 @@ unsafe fn enum_app_paths(root: HKEY, subkey: &str, out: &mut Vec<Candidate>) {
                             .unwrap_or(&name)
                             .to_string();
                         out.push(Candidate {
-                            dedup_key: format!("file:{}|", exe.to_ascii_lowercase()),
+                            dedup_key: format!("exe:{}", norm_path(&exe)),
                             name: stem,
                             target: LaunchTarget::File(exe.clone()),
                             icon_source: exe.clone(),
@@ -434,12 +673,8 @@ fn looks_like_path_or_url(s: &str) -> bool {
     false
 }
 
-fn discover_uwp_like(candidates: &[Candidate], out: &mut Vec<Candidate>) -> Vec<String> {
+fn discover_uwp_like(out: &mut Vec<Candidate>) -> Vec<String> {
     let mut errors = Vec::new();
-    let existing_names: HashSet<String> = candidates
-        .iter()
-        .map(|c| c.name.trim().to_lowercase())
-        .collect();
     unsafe {
         let item: IShellItem =
             match SHGetKnownFolderItem(&FOLDERID_AppsFolder, KNOWN_FOLDER_FLAG(0), None) {
@@ -481,19 +716,26 @@ fn discover_uwp_like(candidates: &[Candidate], out: &mut Vec<Candidate>) -> Vec<
                 continue;
             }
             let lower_parse = parse.to_ascii_lowercase();
-            // Win32 开始菜单应用的自动生成 ID：若同名的文件快捷方式已发现则跳过，
-            // 否则作为系统内置工具（任务管理器、事件查看器等）补入。
+            // 自动生成 ID 多为系统管理工具/旧式快捷方式（事件查看器、本地安全策略、注册表等），全部跳过；
+            // 真正的应用快捷方式已由开始菜单/桌面发现。
             if lower_parse.starts_with("microsoft.autogenerated.{") {
-                if existing_names.contains(&name.to_lowercase()) {
-                    continue;
-                }
-                // 去掉明显的卸载/帮助类条目
-                let nl = name.to_lowercase();
-                if nl.contains("uninstall") || nl.contains("卸载") || nl.contains("help") {
-                    continue;
-                }
+                continue;
             }
-            if lower_parse.contains('\\') {
+            if lower_parse.contains('\\') || is_unwanted_name(&name) {
+                continue;
+            }
+            // 系统壳项：保留 文件资源管理器、控制面板、设置，过滤其余管理/旧版入口
+            const SKIP_UWP: &[&str] = &[
+                "microsoft.windows.computer",
+                "microsoft.windows.shell.rundialog",
+                "microsoft.windows.administrativetools",
+                "microsoft.windows.remotedesktop",
+                "microsoft.windows.mediaplayer32",
+                "microsoft.windows.cortana",
+                "microsoft.windows.sechealthui",
+                "microsoft.internetexplorer.default",
+            ];
+            if SKIP_UWP.iter().any(|p| lower_parse.starts_with(p)) {
                 continue;
             }
             if !seen.insert(lower_parse.clone()) {
@@ -609,8 +851,7 @@ pub fn discover_all(
 
     errors.extend(discover_shortcut_roots(&mut candidates));
     discover_app_paths(&mut candidates);
-    let auto_snapshot = candidates.clone();
-    errors.extend(discover_uwp_like(&auto_snapshot, &mut candidates));
+    errors.extend(discover_uwp_like(&mut candidates));
 
     for m in manual {
         if let Some(c) = manual_to_candidate(m) {
@@ -618,21 +859,75 @@ pub fn discover_all(
         }
     }
 
-    // 去重：同一 dedup_key 保留优先级最高（Manual > 用户开始菜单 > ...）
+    // 第一步：同一可执行文件/同一 UWP 合并为一条。
+    // 多个候选时优先带中文的显示名（如「QQ音乐」优于「QQMusic」），再按来源优先级。
     candidates.sort_by(|a, b| {
         a.dedup_key
             .cmp(&b.dedup_key)
+            .then_with(|| (!name_has_cjk(&a.name)).cmp(&(!name_has_cjk(&b.name))))
             .then(a.source.priority().cmp(&b.source.priority()))
-            .then(a.name.len().cmp(&b.name.len()))
             .then(a.name.cmp(&b.name))
     });
-    let mut deduped: Vec<Candidate> = Vec::with_capacity(candidates.len());
+    let mut by_key: Vec<Candidate> = Vec::with_capacity(candidates.len());
     let mut last_key: Option<String> = None;
     for c in candidates {
         if last_key.as_deref() == Some(c.dedup_key.as_str()) {
             continue;
         }
         last_key = Some(c.dedup_key.clone());
+        by_key.push(c);
+    }
+
+    // App Paths 补充项若位于已发现快捷方式的安装目录子目录内（例如 WPS 的 wps.exe 之于
+    // WPS Office 启动器），视为同一软件的冗余入口，剔除。
+    let shortcut_dirs: Vec<String> = by_key
+        .iter()
+        .filter(|c| c.source != Source::AppPaths && c.source != Source::Uwp)
+        .filter_map(|c| c.dedup_key.strip_prefix("exe:"))
+        .filter_map(|p| Path::new(p).parent().map(|d| norm_path(&d.to_string_lossy())))
+        .collect();
+    by_key.retain(|c| {
+        if c.source != Source::AppPaths {
+            return true;
+        }
+        let Some(exe) = c.dedup_key.strip_prefix("exe:") else {
+            return true;
+        };
+        let Some(dir) = Path::new(exe).parent() else {
+            return true;
+        };
+        let d = norm_path(&dir.to_string_lossy());
+        !shortcut_dirs
+            .iter()
+            .any(|root| d.starts_with(&format!("{root}\\")))
+    });
+
+    // 第二步：同名条目（例如 UWP 版与桌面版同名）只保留来源优先级最高的一条；
+    // 手动添加的条目始终保留，并让同名自动项让位。
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut manual_cands: Vec<Candidate> = Vec::new();
+    let mut auto_cands: Vec<Candidate> = Vec::new();
+    for c in by_key {
+        if c.manual {
+            seen_names.insert(c.name.trim().to_lowercase());
+            manual_cands.push(c);
+        } else {
+            auto_cands.push(c);
+        }
+    }
+    auto_cands.sort_by(|a, b| {
+        a.name
+            .trim()
+            .to_lowercase()
+            .cmp(&b.name.trim().to_lowercase())
+            .then(a.source.priority().cmp(&b.source.priority()))
+            .then(a.name.cmp(&b.name))
+    });
+    let mut deduped: Vec<Candidate> = manual_cands;
+    for c in auto_cands {
+        if !seen_names.insert(c.name.trim().to_lowercase()) {
+            continue;
+        }
         deduped.push(c);
     }
 
@@ -840,5 +1135,66 @@ mod tests {
         assert_eq!(trim_shortcut_suffix("微信 - 快捷方式"), "微信");
         assert_eq!(trim_shortcut_suffix("Google Chrome"), "Google Chrome");
         assert_eq!(trim_shortcut_suffix("快捷方式"), "快捷方式");
+    }
+
+    #[test]
+    fn unwanted_shortcut_names_filtered() {
+        for bad in [
+            "卸载微信",
+            "Uninstall Node.js",
+            "更新程序",
+            "配置工具",
+            "Registry Editor",
+            "注册表编辑器",
+            "Command Prompt",
+            "Windows PowerShell",
+            "Git CMD",
+            "Git Bash",
+            "Administrative Tools",
+            "Server Manager",
+            "Windows Server Backup",
+            "Python 3.15 Manuals (64-bit)",
+            "天翼云电脑（政企版）帮助手册",
+            "事件查看器",
+            "本地安全策略",
+        ] {
+            assert!(is_unwanted_name(bad), "应过滤：{bad}");
+        }
+        for good in [
+            "微信",
+            "微信输入法",
+            "QQ音乐",
+            "Notepad++",
+            "WPS Office",
+            "豆包工作",
+            "轻文档 LiteDoc",
+            "DeepSeek Harness",
+            "Koodo Reader",
+            "Read133",
+            "Git GUI",
+            "Windows Media Player",
+        ] {
+            assert!(!is_unwanted_name(good), "应保留：{good}");
+        }
+    }
+
+    #[test]
+    fn path_normalization_for_dedup() {
+        assert_eq!(
+            norm_path(r#""C:\Program Files\Tencent\Weixin\Weixin.exe""#),
+            r"c:\program files\tencent\weixin\weixin.exe"
+        );
+        assert_eq!(
+            norm_path(r"\\?\C:/Program Files/App/App.exe"),
+            r"c:\program files\app\app.exe"
+        );
+    }
+
+    #[test]
+    fn doc_and_script_targets_rejected() {
+        assert!(is_doc_or_script_target(r"C:\Windows\System32\services.msc"));
+        assert!(is_doc_or_script_target(r"C:\Program Files\Git\ReleaseNotes.html"));
+        assert!(is_doc_or_script_target(r"C:\Program Files\nodejs\nodevars.bat"));
+        assert!(!is_doc_or_script_target(r"C:\Program Files\Tencent\Weixin\Weixin.exe"));
     }
 }

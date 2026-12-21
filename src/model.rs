@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub const CONFIG_VERSION: u32 = 1;
-pub const SNAPSHOT_VERSION: u32 = 3;
+pub const SNAPSHOT_VERSION: u32 = 4;
 
 // 全局热键修饰键（与 Win32 MOD_* 一致，不含 MOD_NOREPEAT）
 pub const MOD_ALT: u32 = 0x0001;
