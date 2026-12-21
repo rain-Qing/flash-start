@@ -289,7 +289,32 @@ pub struct ShowInfo {
     pub height_px: i32,
 }
 
-/// 将主窗口直接显示在鼠标所在位置（居中于光标，并限制在显示器工作区内）。
+/// 计算呼出位置：水平居中于光标，垂直位于光标下方；下方空间不足时翻到光标上方，
+/// 最后再按显示器工作区钳制边界。
+fn popup_origin(
+    cursor_x: i32,
+    cursor_y: i32,
+    w_px: i32,
+    h_px: i32,
+    work: RECT,
+    gap: i32,
+) -> (i32, i32) {
+    let max_x = (work.right - w_px).max(work.left);
+    let max_y = (work.bottom - h_px).max(work.top);
+    let x = (cursor_x - w_px / 2).clamp(work.left, max_x);
+    let below = cursor_y + gap;
+    let above = cursor_y - gap - h_px;
+    let y = if below + h_px <= work.bottom {
+        below.max(work.top)
+    } else if above >= work.top {
+        above.min(max_y)
+    } else {
+        below.clamp(work.top, max_y)
+    };
+    (x, y)
+}
+
+/// 将主窗口显示在鼠标下方（水平居中于光标，空间不足时自动翻到上方，并限制在显示器工作区内）。
 pub fn show_main_window(hwnd: HWND, design_w: f32, design_h: f32) -> ShowInfo {
     unsafe {
         let mut pt = POINT::default();
@@ -316,10 +341,8 @@ pub fn show_main_window(hwnd: HWND, design_w: f32, design_h: f32) -> ShowInfo {
         let scale = (dpi_x as f32 / 96.0).clamp(0.75, 3.0);
         let w_px = (design_w * scale).round() as i32;
         let h_px = (design_h * scale).round() as i32;
-        let max_x = (work.right - w_px).max(work.left);
-        let max_y = (work.bottom - h_px).max(work.top);
-        let x = (pt.x - w_px / 2).clamp(work.left, max_x);
-        let y = (pt.y - h_px / 2).clamp(work.top, max_y);
+        let gap = (12.0 * scale).round() as i32;
+        let (x, y) = popup_origin(pt.x, pt.y, w_px, h_px, work, gap);
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w_px, h_px, SWP_SHOWWINDOW);
         // Win10 圆角：使用窗口区域；半径与界面绘制保持一致
         let r = (16.0 * scale).round() as i32;
@@ -994,6 +1017,43 @@ pub fn message_box(hwnd: HWND, text: &str, title: &str, warning: bool) {
             PCWSTR(wc.as_ptr()),
             MB_OK | if warning { MB_ICONWARNING } else { MB_ICONINFORMATION },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn work() -> RECT {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }
+    }
+
+    #[test]
+    fn popup_appears_below_cursor_centered_horizontally() {
+        let (x, y) = popup_origin(960, 300, 227, 480, work(), 12);
+        assert_eq!(x, 847);
+        assert_eq!(y, 312);
+    }
+
+    #[test]
+    fn popup_flips_above_when_not_enough_space_below() {
+        let (x, y) = popup_origin(960, 900, 227, 480, work(), 12);
+        assert_eq!(x, 847);
+        assert_eq!(y, 408);
+    }
+
+    #[test]
+    fn popup_is_clamped_to_work_area_edges() {
+        let (x0, y0) = popup_origin(10, 5, 227, 480, work(), 12);
+        assert_eq!((x0, y0), (0, 17));
+        let (x1, y1) = popup_origin(1915, 20, 227, 480, work(), 12);
+        assert_eq!(x1, 1693);
+        assert_eq!(y1, 32);
     }
 }
 

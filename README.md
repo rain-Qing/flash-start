@@ -2,7 +2,7 @@
 
 单文件绿色版：`flash-start.exe`（约 1.1 MB），原生 Win32 + Direct2D 自绘，无 WebView / Electron。
 
-当前版本：`v0.6.0`（[下载 Release](https://github.com/rain-Qing/flash-start/releases/latest) · [更新日志](CHANGELOG.md)）。
+当前版本：`v0.6.1`（[下载 Release](https://github.com/rain-Qing/flash-start/releases/latest) · [更新日志](CHANGELOG.md)）。
 
 ## 运行
 
@@ -29,7 +29,7 @@
 | `Ctrl + ,` 或右上角「管理」 | 进入管理页 |
 | `F5` | 手动刷新索引 |
 
-窗口固定为 227×480（原宽度的约三分之一），半透明无边框；呼出时出现在鼠标光标处并按所在显示器工作区自动钳制边界。界面配色跟随系统主题：按 `AppsUseLightTheme` 切换浅色 / 深色，选中、强调与徽标颜色取系统强调色。
+窗口固定为 227×480（原宽度的约三分之一），半透明无边框；呼出时出现在鼠标下方并水平居中于光标（下方空间不足时自动翻到光标上方），同时按所在显示器工作区自动钳制边界。界面配色跟随系统主题：按 `AppsUseLightTheme` 切换浅色 / 深色，选中、强调与徽标颜色取系统强调色。
 
 ## 管理与设置
 
