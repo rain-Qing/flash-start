@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub const CONFIG_VERSION: u32 = 1;
 pub const SNAPSHOT_VERSION: u32 = 5;
 

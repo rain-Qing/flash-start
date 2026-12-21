@@ -2,6 +2,8 @@
 
 单文件绿色版：`flash-start.exe`（约 1.1 MB），原生 Win32 + Direct2D 自绘，无 WebView / Electron。
 
+当前版本：`v0.5.0`，版本变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 运行
 
 双击 `flash-start.exe`。首次运行会显示主界面，创建托盘图标并默认开启开机启动（可在管理页关闭）。
@@ -72,6 +74,12 @@
 - 索引快照：`%LOCALAPPDATA%\FlashStart\cache\index.bin`
 - 图标缓存：`%LOCALAPPDATA%\FlashStart\cache\icons\<id>.bin`（30 天 / 24 MB 自动清理）
 - 日志：`%LOCALAPPDATA%\FlashStart\flashstart.log`
+
+## 版本管理
+
+- 版本号的唯一来源是 `Cargo.toml` 中的 `version`，编译时写入程序；管理页右下角、托盘提示和托盘菜单都会显示当前版本号
+- 版本号遵循语义化版本（`MAJOR.MINOR.PATCH`），功能更新递增 `MINOR`，修复递增 `PATCH`
+- 每次发布在 [CHANGELOG.md](CHANGELOG.md) 顶部记录变更，并在对应提交上打 `vX.Y.Z` 标签
 
 ## 性能设计
 

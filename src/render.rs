@@ -1387,13 +1387,7 @@ impl Renderer {
                     format!("找到 {} 项", d.results.len())
                 }
             }
-            View::Manage => {
-                if d.reorder_pins {
-                    format!("{} 项", d.manage_results.len())
-                } else {
-                    format!("{} 项", d.entries.len())
-                }
-            }
+            View::Manage => format!("v{}", crate::model::APP_VERSION),
         };
         self.draw_text(
             rt,

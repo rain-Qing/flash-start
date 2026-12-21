@@ -1,4 +1,4 @@
-use crate::model::{LaunchTarget, MouseButton};
+use crate::model::{APP_VERSION, LaunchTarget, MouseButton};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use windows::core::{w, GUID, PCWSTR, PWSTR};
@@ -45,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TrackPopupMenu,
     UnhookWindowsHookEx, WNDCLASSEXW, WNDPROC, WINDOW_EX_STYLE, WINDOW_STYLE, CS_HREDRAW,
     CS_VREDRAW, HCURSOR, HHOOK, HICON, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, LR_DEFAULTCOLOR,
-    LWA_ALPHA, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    LWA_ALPHA, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_DISABLED, MF_SEPARATOR, MF_STRING,
     MSLLHOOKSTRUCT, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WH_MOUSE_LL, WM_APP, WM_NULL, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_CLIPCHILDREN,
@@ -248,6 +248,7 @@ pub fn create_main_window(
     design_h: i32,
 ) -> Result<HWND, String> {
     unsafe {
+        let title = wide_null(&format!("FlashStart v{APP_VERSION}"));
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(
                 windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST.0
@@ -255,7 +256,7 @@ pub fn create_main_window(
                     | windows::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED.0,
             ),
             WINDOW_CLASS,
-            w!("FlashStart"),
+            PCWSTR(title.as_ptr()),
             WINDOW_STYLE(
                 windows::Win32::UI::WindowsAndMessaging::WS_POPUP.0
                     | windows::Win32::UI::WindowsAndMessaging::WS_CLIPCHILDREN.0,
@@ -555,6 +556,10 @@ pub fn system_theme() -> SystemTheme {
 
 // ---------- 托盘 ----------
 
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 fn fill_notify_icon(hwnd: HWND, icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> NOTIFYICONDATAW {
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -563,8 +568,8 @@ fn fill_notify_icon(hwnd: HWND, icon: windows::Win32::UI::WindowsAndMessaging::H
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_APP_TRAY;
     nid.hIcon = icon;
-    let tip: Vec<u16> = "FlashStart 快速启动".encode_utf16().collect();
-    let n = tip.len().min(nid.szTip.len() - 1);
+    let tip = wide_null(&format!("FlashStart 快速启动 v{APP_VERSION}"));
+    let n = (tip.len() - 1).min(nid.szTip.len() - 1);
     nid.szTip[..n].copy_from_slice(&tip[..n]);
     nid
 }
@@ -601,6 +606,14 @@ pub fn show_balloon(hwnd: HWND, title: &str, msg: &str, warning: bool) {
 pub fn show_tray_menu(hwnd: HWND, autostart: bool) -> Option<TrayCommand> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
+        let version_label = wide_null(&format!("FlashStart v{APP_VERSION}"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | MF_DISABLED,
+            0,
+            PCWSTR(version_label.as_ptr()),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW as usize, w!("显示主窗口"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_MANAGE as usize, w!("管理与设置"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH as usize, w!("刷新索引"));
