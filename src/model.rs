@@ -1,0 +1,251 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+pub const CONFIG_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION: u32 = 3;
+
+// 全局热键修饰键（与 Win32 MOD_* 一致，不含 MOD_NOREPEAT）
+pub const MOD_ALT: u32 = 0x0001;
+pub const MOD_CONTROL: u32 = 0x0002;
+pub const MOD_SHIFT: u32 = 0x0004;
+pub const MOD_WIN: u32 = 0x0008;
+
+pub const VK_SPACE: u32 = 0x20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum View {
+    #[default]
+    Main,
+    Manage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Source {
+    UserStartMenu,
+    CommonStartMenu,
+    Desktop,
+    AppPaths,
+    Uwp,
+    Manual,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::UserStartMenu | Source::CommonStartMenu => "开始菜单",
+            Source::Desktop => "桌面",
+            Source::AppPaths => "注册表",
+            Source::Uwp => "应用商店",
+            Source::Manual => "手动",
+        }
+    }
+
+    pub fn priority(self) -> u8 {
+        match self {
+            Source::Manual => 0,
+            Source::UserStartMenu => 1,
+            Source::CommonStartMenu => 2,
+            Source::Desktop => 3,
+            Source::AppPaths => 4,
+            Source::Uwp => 5,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaunchTarget {
+    /// 可执行文件、快捷方式（.lnk/.url/.appref-ms）、批处理等本地路径
+    File(String),
+    /// 手动添加的网址
+    Url(String),
+    /// UWP / 商店应用的 AUMID
+    Uwp(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: u64,
+    pub name: String,
+    pub alias: String,
+    pub sort_key: String,
+    pub full_pinyin: String,
+    pub initials: String,
+    pub word_initials: String,
+    pub name_lower: String,
+    pub alias_full: String,
+    pub alias_initials: String,
+    pub alias_word_initials: String,
+    pub target: LaunchTarget,
+    /// 用于向 Shell 请求图标的路径；UWP 为 `uwp:<AUMID>`；网址为空
+    pub icon_source: String,
+    pub source: Source,
+    pub manual: bool,
+    pub available: bool,
+}
+
+pub fn stable_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HotkeyConfig {
+    pub mods: u32,
+    pub vk: u32,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            mods: MOD_CONTROL | MOD_ALT,
+            vk: VK_SPACE,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ManualKind {
+    Path,
+    Url,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ManualEntry {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub alias: String,
+    pub path: String,
+    pub kind: ManualKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Config {
+    pub version: u32,
+    pub hotkey: HotkeyConfig,
+    pub autostart: bool,
+    #[serde(default)]
+    pub hidden_ids: Vec<u64>,
+    #[serde(default)]
+    pub manual: Vec<ManualEntry>,
+    #[serde(default)]
+    pub aliases: HashMap<u64, String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            hotkey: HotkeyConfig::default(),
+            autostart: true,
+            hidden_ids: Vec::new(),
+            manual: Vec::new(),
+            aliases: HashMap::new(),
+        }
+    }
+}
+
+impl Config {
+    pub fn sanitize(&mut self) {
+        if self.version == 0 {
+            self.version = CONFIG_VERSION;
+        }
+        if self.hotkey.vk == 0 {
+            self.hotkey = HotkeyConfig::default();
+        }
+        self.hotkey.mods &= MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN;
+        let mut seen = std::collections::HashSet::new();
+        self.hidden_ids.retain(|id| seen.insert(*id));
+        // 手动项 ID 必须非零且唯一
+        let mut ids = std::collections::HashSet::new();
+        for m in &mut self.manual {
+            if m.id == 0 || !ids.insert(m.id) {
+                m.id = stable_hash(&format!("manual:{}:{}:{}", m.id, m.path, m.name));
+                ids.insert(m.id);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SnapshotFile {
+    pub version: u32,
+    pub entries: Vec<Entry>,
+    pub auto_count: u32,
+    pub built_at_unix: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AppPaths {
+    pub config_dir: PathBuf,
+    pub config_file: PathBuf,
+    pub cache_dir: PathBuf,
+    pub snapshot_file: PathBuf,
+    pub icons_dir: PathBuf,
+    pub log_file: PathBuf,
+}
+
+impl AppPaths {
+    pub fn discover() -> Self {
+        let appdata = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir());
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir());
+        let config_dir = appdata.join("FlashStart");
+        let cache_dir = local.join("FlashStart").join("cache");
+        let icons_dir = cache_dir.join("icons");
+        let log_file = local.join("FlashStart").join("flashstart.log");
+        Self {
+            config_file: config_dir.join("config.json"),
+            snapshot_file: cache_dir.join("index.bin"),
+            config_dir,
+            cache_dir,
+            icons_dir,
+            log_file,
+        }
+    }
+
+    pub fn ensure_dirs(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.config_dir)?;
+        std::fs::create_dir_all(&self.icons_dir)?;
+        if let Some(parent) = self.log_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        Ok(())
+    }
+}
+
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn log_line(paths: &AppPaths, msg: &str) {
+    use std::io::Write;
+    let _ = paths.ensure_dirs();
+    if let Ok(meta) = std::fs::metadata(&paths.log_file) {
+        if meta.len() > 512 * 1024 {
+            let _ = std::fs::write(&paths.log_file, b"");
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.log_file)
+    {
+        let _ = writeln!(f, "[{}] {}", now_unix(), msg);
+    }
+}

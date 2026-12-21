@@ -1,0 +1,4 @@
+/target/
+/flash-start.exe
+*.pdb
+*.log

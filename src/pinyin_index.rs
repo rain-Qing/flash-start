@@ -1,0 +1,262 @@
+use crate::model::Entry;
+use pinyin::ToPinyin;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Keys {
+    /// 全拼（英文按字母展开）
+    pub full: String,
+    /// 逐字首字母（中文每字首字母，英文每字母保留）
+    pub initials: String,
+    /// 按词首字母（中文每字首字母，英文每个单词首字母）
+    pub word_initials: String,
+    /// 归一化后的原文，用于中文/英文原名包含匹配
+    pub lower: String,
+}
+
+/// 归一化查询：转小写，仅保留字母数字（含汉字），去除空白和标点
+pub fn normalize_search(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+pub fn make_keys(s: &str) -> Keys {
+    let mut keys = Keys::default();
+    keys.lower = normalize_search(s);
+    let mut prev_ascii = false;
+    for ch in s.chars() {
+        if let Some(py) = ch.to_pinyin() {
+            let plain = py.plain();
+            keys.full.push_str(plain);
+            let first = py.first_letter();
+            keys.initials.push_str(first);
+            keys.word_initials.push_str(first);
+            prev_ascii = false;
+        } else if ch.is_ascii_alphanumeric() {
+            let lc = ch.to_ascii_lowercase();
+            keys.full.push(lc);
+            keys.initials.push(lc);
+            if !prev_ascii {
+                keys.word_initials.push(lc);
+            }
+            prev_ascii = true;
+        } else if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                keys.full.push(lc);
+                keys.initials.push(lc);
+                keys.word_initials.push(lc);
+            }
+            prev_ascii = false;
+        } else {
+            prev_ascii = false;
+        }
+    }
+    keys
+}
+
+impl Entry {
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        id: u64,
+        name: String,
+        alias: String,
+        target: crate::model::LaunchTarget,
+        icon_source: String,
+        source: crate::model::Source,
+        manual: bool,
+        available: bool,
+    ) -> Self {
+        let name = name.trim().to_string();
+        let name = if name.is_empty() {
+            "未命名".to_string()
+        } else {
+            name
+        };
+        let alias = alias.trim().to_string();
+        let nk = make_keys(&name);
+        let ak = make_keys(&alias);
+        let sort_key = if nk.full.is_empty() {
+            nk.lower.clone()
+        } else {
+            nk.full.clone()
+        };
+        Entry {
+            id,
+            name,
+            alias,
+            sort_key,
+            full_pinyin: nk.full,
+            initials: nk.initials,
+            word_initials: nk.word_initials,
+            name_lower: nk.lower,
+            alias_full: ak.full,
+            alias_initials: ak.initials,
+            alias_word_initials: ak.word_initials,
+            target,
+            icon_source,
+            source,
+            manual,
+            available,
+        }
+    }
+}
+
+fn key_matches(full: &str, initials: &str, word_initials: &str, lower: &str, q: &str) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    full.starts_with(q)
+        || initials.starts_with(q)
+        || word_initials.starts_with(q)
+        || lower.starts_with(q)
+        || lower.contains(q)
+}
+
+pub fn entry_matches(e: &Entry, q: &str) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    if key_matches(
+        &e.full_pinyin,
+        &e.initials,
+        &e.word_initials,
+        &e.name_lower,
+        q,
+    ) {
+        return true;
+    }
+    !e.alias_full.is_empty()
+        && key_matches(
+            &e.alias_full,
+            &e.alias_initials,
+            &e.alias_word_initials,
+            &e.alias_full,
+            q,
+        )
+}
+
+/// 增量搜索缓存：查询扩展时只在上次结果内继续过滤。
+#[derive(Default)]
+pub struct SearchCache {
+    last_query: String,
+    last_indices: Vec<u32>,
+}
+
+impl SearchCache {
+    pub fn invalidate(&mut self) {
+        self.last_query.clear();
+        self.last_indices.clear();
+    }
+
+    /// `base` 为允许参与搜索的条目下标（已排序）。
+    pub fn search(&mut self, entries: &[Entry], base: &[u32], raw_query: &str) -> Vec<u32> {
+        let q = normalize_search(raw_query);
+        if q.is_empty() {
+            self.last_query.clear();
+            self.last_indices = base.to_vec();
+            return base.to_vec();
+        }
+        let result: Vec<u32> =
+            if !self.last_query.is_empty() && q.starts_with(&self.last_query) {
+                self.last_indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| entry_matches(&entries[i as usize], &q))
+                    .collect()
+            } else {
+                base.iter()
+                    .copied()
+                    .filter(|&i| entry_matches(&entries[i as usize], &q))
+                    .collect()
+            };
+        self.last_query = q;
+        self.last_indices = result.clone();
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinyin_keys_for_chinese_and_english() {
+        let k = make_keys("微信");
+        assert_eq!(k.full, "weixin");
+        assert_eq!(k.initials, "wx");
+        assert_eq!(k.word_initials, "wx");
+        assert_eq!(k.lower, "微信");
+
+        let k = make_keys("Google Chrome");
+        assert_eq!(k.full, "googlechrome");
+        assert_eq!(k.initials, "googlechrome");
+        assert_eq!(k.word_initials, "gc");
+        assert_eq!(k.lower, "googlechrome");
+
+        let k = make_keys("抖音直播伴侣");
+        assert_eq!(k.initials, "dyzbbl");
+
+        let k = make_keys("Visual Studio Code");
+        assert_eq!(k.word_initials, "vsc");
+        assert!(k.full.starts_with("visualstudiocode"));
+    }
+
+    #[test]
+    fn search_matches_initials_full_and_contains() {
+        use crate::model::{LaunchTarget, Source};
+        let mk = |name: &str, id: u64| {
+            Entry::build(
+                id,
+                name.to_string(),
+                String::new(),
+                LaunchTarget::File("x".into()),
+                String::new(),
+                Source::UserStartMenu,
+                false,
+                true,
+            )
+        };
+        let mut entries = vec![
+            mk("微信", 1),
+            mk("网易云音乐", 2),
+            mk("Google Chrome", 3),
+            mk("Visual Studio Code", 4),
+            mk("文件资源管理器", 5),
+        ];
+        entries.sort_by(|a, b| a.sort_key.cmp(&b.sort_key).then(a.id.cmp(&b.id)));
+        let base: Vec<u32> = (0..entries.len() as u32).collect();
+        let mut cache = SearchCache::default();
+        let r = cache.search(&entries, &base, "wx");
+        assert_eq!(r.len(), 1);
+        assert_eq!(entries[r[0] as usize].name, "微信");
+        let r = cache.search(&entries, &base, "wyyy");
+        assert_eq!(r.len(), 1);
+        assert_eq!(entries[r[0] as usize].name, "网易云音乐");
+        let r = cache.search(&entries, &base, "vsc");
+        assert_eq!(entries[r[0] as usize].name, "Visual Studio Code");
+        let r = cache.search(&entries, &base, "chrome");
+        assert_eq!(entries[r[0] as usize].name, "Google Chrome");
+        let r = cache.search(&entries, &base, "文件");
+        assert_eq!(entries[r[0] as usize].name, "文件资源管理器");
+        let r = cache.search(&entries, &base, "");
+        assert_eq!(r.len(), entries.len());
+    }
+
+    #[test]
+    fn sorting_is_by_pinyin() {
+        let a = make_keys("微信");
+        let b = make_keys("钉钉");
+        let c = make_keys("Visual Studio Code");
+        let mut v = vec![a, b, c];
+        v.sort_by(|x, y| x.full.cmp(&y.full));
+        assert_eq!(v[0].full, "dingding");
+        assert_eq!(v[1].full, "visualstudiocode");
+        assert_eq!(v[2].full, "weixin");
+    }
+}

@@ -1,0 +1,660 @@
+use crate::model::LaunchTarget;
+use std::path::PathBuf;
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM, ERROR_ALREADY_EXISTS,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateRoundRectRgn, GetMonitorInfoW, HBRUSH, HMONITOR, MonitorFromPoint, SetWindowRgn, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
+};
+use windows::Win32::UI::Shell::{
+    ApplicationActivationManager, ShellExecuteExW, Shell_NotifyIconW, IApplicationActivationManager,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DestroyMenu,
+    FindWindowW, GetCursorPos, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, RegisterClassExW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TrackPopupMenu,
+    WNDCLASSEXW, WNDPROC, WINDOW_EX_STYLE,
+    WINDOW_STYLE, CS_HREDRAW, CS_VREDRAW, HCURSOR, HICON, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
+    LR_DEFAULTCOLOR, LWA_ALPHA, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_CLIPCHILDREN,
+};
+pub const WINDOW_CLASS: PCWSTR = w!("FlashStartMainWindow");
+pub const WM_APP_SHOW: u32 = WM_APP + 10;
+pub const WM_APP_WORKER: u32 = WM_APP + 11;
+pub const WM_APP_TRAY: u32 = WM_APP + 12;
+pub const TRAY_ID: u32 = 1;
+pub const HOTKEY_ID: i32 = 1;
+
+pub const CMD_SHOW: u32 = 100;
+pub const CMD_MANAGE: u32 = 101;
+pub const CMD_REFRESH: u32 = 102;
+pub const CMD_AUTOSTART: u32 = 103;
+pub const CMD_EXIT: u32 = 104;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayCommand {
+    Show,
+    Manage,
+    Refresh,
+    ToggleAutostart,
+    Exit,
+}
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn module_handle() -> windows::Win32::Foundation::HMODULE {
+    unsafe { GetModuleHandleW(None).unwrap_or_default() }
+}
+
+pub fn set_dpi_awareness() {
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
+}
+
+/// 生成一个 32x32 的“闪电”应用图标（32 位带 Alpha），失败时回退系统图标。
+pub fn create_app_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
+    unsafe {
+        if let Ok(icon) = build_bolt_icon(32) {
+            return icon;
+        }
+        windows::Win32::UI::WindowsAndMessaging::LoadIconW(
+            None,
+            windows::Win32::UI::WindowsAndMessaging::IDI_APPLICATION,
+        )
+        .unwrap_or_default()
+    }
+}
+
+unsafe fn build_bolt_icon(size: i32) -> windows::core::Result<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    let n = size as usize;
+    // 4x 超采样生成平滑边缘
+    let ss = 4usize;
+    let mut rgba = vec![0u8; n * n * 4];
+    let bolt: [(f32, f32); 6] = [
+        (18.5, 3.5),
+        (8.5, 18.0),
+        (14.8, 18.0),
+        (13.0, 28.8),
+        (23.8, 13.2),
+        (17.2, 13.2),
+    ];
+    let in_bolt = |x: f32, y: f32| -> bool {
+        let mut inside = false;
+        let mut j = bolt.len() - 1;
+        for i in 0..bolt.len() {
+            let (xi, yi) = bolt[i];
+            let (xj, yj) = bolt[j];
+            if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    };
+    let in_rounded = |x: f32, y: f32| -> bool {
+        let r = 7.0f32;
+        let cx = x.clamp(r, 32.0 - r);
+        let cy = y.clamp(r, 32.0 - r);
+        let dx = x - cx;
+        let dy = y - cy;
+        dx * dx + dy * dy <= r * r
+    };
+    for py in 0..n {
+        for px in 0..n {
+            let mut acc = [0.0f32; 4];
+            let mut cnt = 0.0f32;
+            for sy in 0..ss {
+                for sx in 0..ss {
+                    let x = ((px * ss + sx) as f32 + 0.5) / ss as f32;
+                    let y = ((py * ss + sy) as f32 + 0.5) / ss as f32;
+                    if !in_rounded(x, y) {
+                        continue;
+                    }
+                    cnt += 1.0;
+                    let (r, g, b) = if in_bolt(x, y) {
+                        (255.0, 255.0, 255.0)
+                    } else {
+                        let t = (x + y) / 64.0;
+                        (
+                            74.0 * (1.0 - t) + 52.0 * t,
+                            140.0 * (1.0 - t) + 84.0 * t,
+                            255.0 * (1.0 - t) + 220.0 * t,
+                        )
+                    };
+                    acc[0] += r;
+                    acc[1] += g;
+                    acc[2] += b;
+                    acc[3] += 1.0;
+                }
+            }
+            let total = (ss * ss) as f32;
+            let a = acc[3] / total;
+            let idx = (py * n + px) * 4;
+            if acc[3] > 0.0 {
+                rgba[idx] = (acc[0] / acc[3]) as u8;
+                rgba[idx + 1] = (acc[1] / acc[3]) as u8;
+                rgba[idx + 2] = (acc[2] / acc[3]) as u8;
+            }
+            rgba[idx + 3] = (a * 255.0) as u8;
+        }
+    }
+    // 组装 RT_ICON 资源：BITMAPINFOHEADER + 自下而上 BGRA + AND 掩码
+    let mut data: Vec<u8> = Vec::with_capacity(40 + n * n * 4 + n * ((n + 31) / 32) * 4);
+    let mut hdr = [0u32; 10];
+    hdr[0] = 40;
+    hdr[1] = size as u32;
+    hdr[2] = (size * 2) as u32; // XOR + AND
+    hdr[3] = 1 | (32 << 16);
+    hdr[4] = 0; // BI_RGB
+    hdr[5] = (size * size * 4) as u32;
+    for w in hdr {
+        data.extend_from_slice(&w.to_le_bytes());
+    }
+    for y in (0..n).rev() {
+        for x in 0..n {
+            let i = (y * n + x) * 4;
+            data.push(rgba[i + 2]); // B
+            data.push(rgba[i + 1]); // G
+            data.push(rgba[i]); // R
+            data.push(rgba[i + 3]); // A
+        }
+    }
+    let mask_row = ((n + 31) / 32) * 4;
+    data.extend(std::iter::repeat(0u8).take(mask_row * n));
+    CreateIconFromResourceEx(&data, BOOL(1), 0x0003_0000, size, size, LR_DEFAULTCOLOR)
+}
+
+pub unsafe fn register_window_class(
+    hinst: windows::Win32::Foundation::HINSTANCE,
+    icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    cursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR,
+    proc_: WNDPROC,
+) -> bool {
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: windows::Win32::UI::WindowsAndMessaging::CS_HREDRAW
+            | windows::Win32::UI::WindowsAndMessaging::CS_VREDRAW,
+        lpfnWndProc: proc_,
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: icon,
+        hCursor: cursor,
+        hbrBackground: HBRUSH::default(),
+        lpszMenuName: PCWSTR::null(),
+        lpszClassName: WINDOW_CLASS,
+        hIconSm: icon,
+    };
+    RegisterClassExW(&wc) != 0
+}
+
+pub fn load_cursor() -> windows::Win32::UI::WindowsAndMessaging::HCURSOR {
+    unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() }
+}
+
+pub fn create_main_window(
+    hinst: windows::Win32::Foundation::HINSTANCE,
+    design_w: i32,
+    design_h: i32,
+) -> Result<HWND, String> {
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(
+                windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST.0
+                    | windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW.0
+                    | windows::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED.0,
+            ),
+            WINDOW_CLASS,
+            w!("FlashStart"),
+            WINDOW_STYLE(
+                windows::Win32::UI::WindowsAndMessaging::WS_POPUP.0
+                    | windows::Win32::UI::WindowsAndMessaging::WS_CLIPCHILDREN.0,
+            ),
+            -32000,
+            -32000,
+            design_w,
+            design_h,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW 失败: {e:?}"))?;
+        // 半透明（92% 不透明），保证文字可读且能隐约看到桌面
+        windows::Win32::UI::WindowsAndMessaging::SetLayeredWindowAttributes(
+            hwnd,
+            windows::Win32::Foundation::COLORREF(0),
+            236,
+            windows::Win32::UI::WindowsAndMessaging::LWA_ALPHA,
+        )
+        .map_err(|e| format!("SetLayeredWindowAttributes 失败: {e:?}"))?;
+        Ok(hwnd)
+    }
+}
+
+pub struct ShowInfo {
+    pub scale: f32,
+    pub width_px: i32,
+    pub height_px: i32,
+}
+
+/// 将主窗口显示在鼠标所在显示器的工作区中央偏上位置。
+pub fn show_main_window(hwnd: HWND, design_w: f32, design_h: f32) -> ShowInfo {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let hmon: HMONITOR = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            work = mi.rcWork;
+        }
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_err() || dpi_x == 0 {
+            dpi_x = 96;
+        }
+        let scale = (dpi_x as f32 / 96.0).clamp(0.75, 3.0);
+        let w_px = (design_w * scale).round() as i32;
+        let h_px = (design_h * scale).round() as i32;
+        let work_w = work.right - work.left;
+        let work_h = work.bottom - work.top;
+        let x = work.left + (work_w - w_px) / 2;
+        let y = work.top + ((work_h - h_px) as f32 * 0.38).round() as i32;
+        let x = x.max(work.left);
+        let y = y.max(work.top);
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w_px, h_px, SWP_SHOWWINDOW);
+        // Win10 圆角：使用窗口区域；半径与界面绘制保持一致
+        let r = (16.0 * scale).round() as i32;
+        let rgn = CreateRoundRectRgn(0, 0, w_px + 1, h_px + 1, r * 2, r * 2);
+        if !rgn.is_invalid() {
+            let _ = SetWindowRgn(hwnd, rgn, true);
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        ShowInfo {
+            scale,
+            width_px: w_px,
+            height_px: h_px,
+        }
+    }
+}
+
+pub fn hide_main_window(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+pub fn register_hotkey(hwnd: HWND, mods: u32, vk: u32) -> bool {
+    unsafe {
+        RegisterHotKey(
+            hwnd,
+            HOTKEY_ID,
+            HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT.0),
+            vk,
+        )
+        .is_ok()
+    }
+}
+
+pub fn unregister_hotkey(hwnd: HWND) {
+    unsafe {
+        let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+    }
+}
+
+// ---------- 托盘 ----------
+
+fn fill_notify_icon(hwnd: HWND, icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ID;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_APP_TRAY;
+    nid.hIcon = icon;
+    let tip: Vec<u16> = "FlashStart 快速启动".encode_utf16().collect();
+    let n = tip.len().min(nid.szTip.len() - 1);
+    nid.szTip[..n].copy_from_slice(&tip[..n]);
+    nid
+}
+
+pub fn add_tray_icon(hwnd: HWND, icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> bool {
+    unsafe {
+        let nid = fill_notify_icon(hwnd, icon);
+        Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+    }
+}
+
+pub fn remove_tray_icon(hwnd: HWND) {
+    unsafe {
+        let nid = fill_notify_icon(hwnd, windows::Win32::UI::WindowsAndMessaging::HICON::default());
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+pub fn show_balloon(hwnd: HWND, title: &str, msg: &str, warning: bool) {
+    unsafe {
+        let mut nid = fill_notify_icon(hwnd, windows::Win32::UI::WindowsAndMessaging::HICON::default());
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = if warning { NIIF_WARNING } else { NIIF_INFO };
+        let t: Vec<u16> = title.encode_utf16().collect();
+        let m: Vec<u16> = msg.encode_utf16().collect();
+        let tn = t.len().min(nid.szInfoTitle.len() - 1);
+        nid.szInfoTitle[..tn].copy_from_slice(&t[..tn]);
+        let mn = m.len().min(nid.szInfo.len() - 1);
+        nid.szInfo[..mn].copy_from_slice(&m[..mn]);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+pub fn show_tray_menu(hwnd: HWND, autostart: bool) -> Option<TrayCommand> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW as usize, w!("显示主窗口"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_MANAGE as usize, w!("管理与设置"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH as usize, w!("刷新索引"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let flags = if autostart {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(menu, flags, CMD_AUTOSTART as usize, w!("开机启动"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, w!("退出 FlashStart"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let r = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let cmd = r.0 as u32;
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        match cmd {
+            CMD_SHOW => Some(TrayCommand::Show),
+            CMD_MANAGE => Some(TrayCommand::Manage),
+            CMD_REFRESH => Some(TrayCommand::Refresh),
+            CMD_AUTOSTART => Some(TrayCommand::ToggleAutostart),
+            CMD_EXIT => Some(TrayCommand::Exit),
+            _ => None,
+        }
+    }
+}
+
+// ---------- 单实例 ----------
+
+pub enum InstanceCheck {
+    First(HANDLE),
+    AlreadyRunning,
+}
+
+pub fn acquire_single_instance() -> InstanceCheck {
+    unsafe {
+        match CreateMutexW(None, false, w!("Local\\FlashStart_SingleInstance")) {
+            Ok(h) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(h);
+                    InstanceCheck::AlreadyRunning
+                } else {
+                    InstanceCheck::First(h)
+                }
+            }
+            Err(_) => InstanceCheck::AlreadyRunning,
+        }
+    }
+}
+
+pub fn signal_existing_instance(show: bool) {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(WINDOW_CLASS, None) {
+            if !hwnd.0.is_null() {
+                let _ = PostMessageW(
+                    hwnd,
+                    if show { WM_APP_SHOW } else { WM_APP_TRAY },
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+}
+
+// ---------- 开机启动 ----------
+
+pub fn exe_path_string() -> String {
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe {
+        windows::Win32::System::LibraryLoader::GetModuleFileNameW(None, &mut buf)
+    };
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+pub fn set_autostart(enabled: bool) -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let r = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        );
+        if r.is_err() {
+            return false;
+        }
+        let ok = if enabled {
+            let exe = exe_path_string();
+            let cmd = format!("\"{exe}\" --autostart");
+            let wcmd = wide(&cmd);
+            let bytes: Vec<u8> = wcmd.iter().flat_map(|u| u.to_le_bytes()).collect();
+            RegSetValueExW(hkey, w!("FlashStart"), 0, REG_SZ, Some(&bytes)).is_ok()
+        } else {
+            let r = RegDeleteValueW(hkey, w!("FlashStart"));
+            r.is_ok() || r.0 == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.0
+        };
+        let _ = RegCloseKey(hkey);
+        ok
+    }
+}
+
+// ---------- 文件选择对话框 ----------
+
+pub fn pick_files(hwnd: HWND) -> Vec<PathBuf> {
+    unsafe {
+        let mut buf = vec![0u16; 32768];
+        let filter: Vec<u16> = "程序与快捷方式\0*.exe;*.lnk;*.url;*.appref-ms;*.bat;*.cmd\0所有文件\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let title: Vec<u16> = "选择要添加的程序或快捷方式\0".encode_utf16().collect();
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = PCWSTR(filter.as_ptr());
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = PWSTR(buf.as_mut_ptr());
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrTitle = PCWSTR(title.as_ptr());
+        ofn.Flags = OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_ALLOWMULTISELECT
+            | OFN_NOCHANGEDIR;
+        let ok = GetOpenFileNameW(&mut ofn);
+        if !ok.as_bool() {
+            return Vec::new();
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < buf.len() {
+            let start = i;
+            while i < buf.len() && buf[i] != 0 {
+                i += 1;
+            }
+            if i == start {
+                break;
+            }
+            parts.push(String::from_utf16_lossy(&buf[start..i]));
+            i += 1;
+        }
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        if parts.len() == 1 {
+            return vec![PathBuf::from(&parts[0])];
+        }
+        let dir = PathBuf::from(&parts[0]);
+        parts[1..].iter().map(|p| dir.join(p)).collect()
+    }
+}
+
+// ---------- 启动程序 ----------
+
+#[derive(Debug, Clone)]
+pub enum LaunchFailure {
+    Cancelled,
+    Message(String),
+}
+
+fn win32_code(e: &windows::core::Error) -> u32 {
+    let c = e.code().0 as u32;
+    if c & 0xFFFF_0000 == 0x8007_0000 {
+        c & 0xFFFF
+    } else {
+        c
+    }
+}
+
+fn shell_error(e: windows::core::Error) -> LaunchFailure {
+    let code = win32_code(&e);
+    if code == 1223 {
+        return LaunchFailure::Cancelled;
+    }
+    let msg = match code {
+        2 | 3 => "找不到目标程序或快捷方式".to_string(),
+        5 => "访问被拒绝".to_string(),
+        1155 => "没有关联的应用程序".to_string(),
+        193 => "不是有效的 Win32 应用程序".to_string(),
+        _ => format!("启动失败（错误码 {code}）"),
+    };
+    LaunchFailure::Message(msg)
+}
+
+unsafe fn shell_exec(file: &str, params: Option<&str>, verb: PCWSTR) -> Result<(), LaunchFailure> {
+    let wfile = wide(file);
+    let wparams = params.map(wide);
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+        hwnd: HWND::default(),
+        lpVerb: verb,
+        lpFile: PCWSTR(wfile.as_ptr()),
+        lpParameters: match &wparams {
+            Some(v) => PCWSTR(v.as_ptr()),
+            None => PCWSTR::null(),
+        },
+        lpDirectory: PCWSTR::null(),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    ShellExecuteExW(&mut sei).map_err(shell_error)
+}
+
+pub fn launch_target(target: &LaunchTarget) -> Result<(), LaunchFailure> {
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = match target {
+            LaunchTarget::File(path) => shell_exec(path, None, w!("open")),
+            LaunchTarget::Url(url) => shell_exec(url, None, w!("open")),
+            LaunchTarget::Uwp(aumid) => activate_uwp(aumid),
+        };
+        if hr.is_ok() {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+unsafe fn activate_uwp(aumid: &str) -> Result<(), LaunchFailure> {
+    let try_com = (|| -> windows::core::Result<u32> {
+        let mgr: IApplicationActivationManager =
+            CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+        let wa = wide(aumid);
+        mgr.ActivateApplication(PCWSTR(wa.as_ptr()), w!(""), windows::Win32::UI::Shell::ACTIVATEOPTIONS(0))
+    })();
+    match try_com {
+        Ok(_) => Ok(()),
+        Err(_) => {
+            // 回退：通过 Explorer 打开 AppsFolder 下的 AUMID（兼容稀疏包与自动生成 ID）
+            let params = format!("shell:AppsFolder\\{aumid}");
+            shell_exec("explorer.exe", Some(&params), w!("open"))
+        }
+    }
+}
+
+// ---------- 消息框 ----------
+
+pub fn message_box(hwnd: HWND, text: &str, title: &str, warning: bool) {
+    unsafe {
+        let wt = wide(text);
+        let wc = wide(title);
+        MessageBoxW(
+            hwnd,
+            PCWSTR(wt.as_ptr()),
+            PCWSTR(wc.as_ptr()),
+            MB_OK | if warning { MB_ICONWARNING } else { MB_ICONINFORMATION },
+        );
+    }
+}
+
+
+
+
