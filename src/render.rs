@@ -1,6 +1,7 @@
 use crate::icon::IconImage;
 use crate::layout::*;
 use crate::model::{Config, Entry, View};
+use crate::pinyin_index::{entry_letter_index, SIDEBAR_INDEX_CHARS};
 use crate::platform;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_DRAW_TEXT_OPTIONS_NONE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteInlineObject, IDWriteTextFormat, IDWriteTextLayout,
@@ -34,24 +35,118 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
 }
 
-const C_BG: Color = rgb(18, 21, 29);
-const C_BORDER: Color = rgb(50, 58, 78);
-const C_DIVIDER: Color = rgb(40, 46, 61);
-const C_TEXT: Color = rgb(242, 245, 250);
-const C_TEXT_DIM: Color = rgb(160, 171, 190);
-const C_TEXT_MUTED: Color = rgb(112, 123, 144);
-const C_ACCENT: Color = rgb(90, 167, 255);
-const C_SELECTED: Color = rgb(33, 55, 90);
-const C_HOVER: Color = rgb(34, 41, 56);
-const C_BADGE_BG: Color = rgb(40, 47, 63);
-const C_BADGE_SEL: Color = rgb(46, 80, 126);
-const C_BTN_BG: Color = rgb(33, 39, 53);
-const C_BTN_HOVER: Color = rgb(47, 57, 78);
-const C_BTN_BORDER: Color = rgb(56, 66, 88);
-const C_CHIP_BG: Color = rgb(62, 48, 29);
-const C_CHIP_TEXT: Color = rgb(232, 179, 106);
-const C_DANGER_BG: Color = rgb(88, 42, 50);
-const C_DANGER_TEXT: Color = rgb(255, 160, 160);
+fn rgba(c: Color, a: f32) -> Color {
+    [c[0], c[1], c[2], a]
+}
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    [
+        a[0] * (1.0 - t) + b[0] * t,
+        a[1] * (1.0 - t) + b[1] * t,
+        a[2] * (1.0 - t) + b[2] * t,
+        1.0,
+    ]
+}
+
+/// 跟随系统浅色 / 深色主题与强调色的调色板
+#[derive(Clone, Copy)]
+pub struct Theme {
+    dark: bool,
+    bg: Color,
+    border: Color,
+    divider: Color,
+    text: Color,
+    text_dim: Color,
+    text_muted: Color,
+    accent: Color,
+    accent_text: Color,
+    selected: Color,
+    selected_border: Color,
+    hover: Color,
+    badge_bg: Color,
+    badge_sel: Color,
+    btn_bg: Color,
+    btn_hover: Color,
+    btn_border: Color,
+    chip_bg: Color,
+    chip_text: Color,
+    danger_bg: Color,
+    danger_text: Color,
+    scrollbar_track: Color,
+    scrollbar_thumb: Color,
+    sidebar_pill: Color,
+}
+
+impl Theme {
+    pub fn system() -> Self {
+        let st = platform::system_theme();
+        let accent_raw = [
+            st.accent_rgb[0] as f32 / 255.0,
+            st.accent_rgb[1] as f32 / 255.0,
+            st.accent_rgb[2] as f32 / 255.0,
+            1.0,
+        ];
+        if st.dark {
+            let bg = rgb(32, 32, 32);
+            let accent = mix(accent_raw, rgb(255, 255, 255), 0.40);
+            Self {
+                dark: true,
+                bg,
+                border: rgb(62, 62, 62),
+                divider: rgb(48, 48, 48),
+                text: rgb(255, 255, 255),
+                text_dim: rgb(205, 205, 205),
+                text_muted: rgb(142, 142, 142),
+                accent,
+                accent_text: rgb(16, 16, 16),
+                selected: mix(bg, accent, 0.28),
+                selected_border: rgba(accent, 0.65),
+                hover: rgb(46, 46, 46),
+                badge_bg: rgb(54, 54, 54),
+                badge_sel: accent,
+                btn_bg: rgb(43, 43, 43),
+                btn_hover: rgb(58, 58, 58),
+                btn_border: rgb(72, 72, 72),
+                chip_bg: rgb(74, 58, 32),
+                chip_text: rgb(240, 194, 122),
+                danger_bg: rgb(92, 44, 50),
+                danger_text: rgb(255, 165, 165),
+                scrollbar_track: rgba(rgb(160, 160, 160), 0.20),
+                scrollbar_thumb: rgba(rgb(210, 210, 210), 0.45),
+                sidebar_pill: accent,
+            }
+        } else {
+            let bg = rgb(243, 243, 243);
+            let accent = accent_raw;
+            Self {
+                dark: false,
+                bg,
+                border: rgb(205, 205, 205),
+                divider: rgb(224, 224, 224),
+                text: rgb(28, 28, 28),
+                text_dim: rgb(72, 72, 72),
+                text_muted: rgb(128, 128, 128),
+                accent,
+                accent_text: rgb(255, 255, 255),
+                selected: mix(bg, accent, 0.16),
+                selected_border: rgba(accent, 0.68),
+                hover: rgb(232, 232, 232),
+                badge_bg: rgb(226, 226, 226),
+                badge_sel: accent,
+                btn_bg: rgb(252, 252, 252),
+                btn_hover: rgb(236, 236, 236),
+                btn_border: rgb(206, 206, 206),
+                chip_bg: rgb(255, 242, 220),
+                chip_text: rgb(140, 86, 0),
+                danger_bg: rgb(253, 230, 232),
+                danger_text: rgb(190, 38, 45),
+                scrollbar_track: rgba(rgb(0, 0, 0), 0.08),
+                scrollbar_thumb: rgba(rgb(0, 0, 0), 0.28),
+                sidebar_pill: accent,
+            }
+        }
+    }
+}
 
 pub struct Formats {
     pub search: IDWriteTextFormat,
@@ -66,6 +161,7 @@ pub struct Formats {
     pub badge: IDWriteTextFormat,
     pub empty: IDWriteTextFormat,
     pub hint: IDWriteTextFormat,
+    pub sidebar: IDWriteTextFormat,
     pub ellipsis_name: IDWriteInlineObject,
     pub ellipsis_small: IDWriteInlineObject,
 }
@@ -94,6 +190,9 @@ pub struct PaintData<'a> {
     pub snapshot_ready: bool,
     pub config: &'a Config,
     pub icons: &'a HashMap<u64, Arc<IconImage>>,
+    pub theme: Theme,
+    pub sidebar_drag: bool,
+    pub sidebar_hover: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -112,6 +211,7 @@ pub struct Renderer {
     dpi: f32,
     rt_px: (u32, u32),
     hwnd: HWND,
+    theme: Theme,
 }
 
 fn make_format(
@@ -145,30 +245,32 @@ impl Renderer {
                     .map_err(|e| format!("D2D1CreateFactory: {e:?}"))?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory: {e:?}"))?;
-            let search = make_format(&dwrite, 19.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)
+            let search = make_format(&dwrite, 14.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)
                 .map_err(|e| format!("fmt search: {e:?}"))?;
-            let placeholder = make_format(&dwrite, 17.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)
+            let placeholder = make_format(&dwrite, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)
                 .map_err(|e| format!("fmt placeholder: {e:?}"))?;
-            let prompt = make_format(&dwrite, 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)
+            let prompt = make_format(&dwrite, 10.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)
                 .map_err(|e| format!("fmt prompt: {e:?}"))?;
-            let name = make_format(&dwrite, 15.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)
+            let name = make_format(&dwrite, 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)
                 .map_err(|e| format!("fmt name: {e:?}"))?;
-            let small = make_format(&dwrite, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)
+            let small = make_format(&dwrite, 9.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)
                 .map_err(|e| format!("fmt small: {e:?}"))?;
-            let small_right = make_format(&dwrite, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING)
+            let small_right = make_format(&dwrite, 9.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING)
                 .map_err(|e| format!("fmt small_right: {e:?}"))?;
-            let footer = make_format(&dwrite, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)
+            let footer = make_format(&dwrite, 9.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)
                 .map_err(|e| format!("fmt footer: {e:?}"))?;
-            let footer_right = make_format(&dwrite, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING)
+            let footer_right = make_format(&dwrite, 9.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING)
                 .map_err(|e| format!("fmt footer_right: {e:?}"))?;
-            let button = make_format(&dwrite, 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)
+            let button = make_format(&dwrite, 10.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)
                 .map_err(|e| format!("fmt button: {e:?}"))?;
-            let badge = make_format(&dwrite, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)
+            let badge = make_format(&dwrite, 9.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)
                 .map_err(|e| format!("fmt badge: {e:?}"))?;
-            let empty = make_format(&dwrite, 15.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)
+            let empty = make_format(&dwrite, 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)
                 .map_err(|e| format!("fmt empty: {e:?}"))?;
-            let hint = make_format(&dwrite, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)
+            let hint = make_format(&dwrite, 10.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER)
                 .map_err(|e| format!("fmt hint: {e:?}"))?;
+            let sidebar = make_format(&dwrite, 8.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)
+                .map_err(|e| format!("fmt sidebar: {e:?}"))?;
             let ellipsis_name = dwrite
                 .CreateEllipsisTrimmingSign(&name)
                 .map_err(|e| format!("ellipsis name: {e:?}"))?;
@@ -193,6 +295,7 @@ impl Renderer {
                     badge,
                     empty,
                     hint,
+                    sidebar,
                     ellipsis_name,
                     ellipsis_small,
                 },
@@ -200,6 +303,7 @@ impl Renderer {
                 dpi: 96.0,
                 rt_px: (0, 0),
                 hwnd: HWND::default(),
+                theme: Theme::system(),
             })
         }
     }
@@ -485,8 +589,6 @@ impl Renderer {
                 }
             }
             if let Some(bmp) = self.bitmaps.get(&entry.id) {
-                let Some(brush) = &self.brush else { return true };
-                let _ = brush;
                 let dest = D2D_RECT_F {
                     left: x,
                     top: y,
@@ -516,7 +618,7 @@ impl Renderer {
         radius: f32,
         dim: bool,
     ) {
-        self.fill_round(rt, rect, radius, C_BADGE_BG);
+        self.fill_round(rt, rect, radius, self.theme.badge_bg);
         let ch = entry
             .name
             .chars()
@@ -528,7 +630,11 @@ impl Renderer {
             &ch,
             &self.formats.badge,
             rect,
-            if dim { C_TEXT_MUTED } else { C_ACCENT },
+            if dim {
+                self.theme.text_muted
+            } else {
+                self.theme.accent
+            },
             None,
         );
     }
@@ -537,6 +643,7 @@ impl Renderer {
         if self.rt.is_none() || self.brush.is_none() {
             return PaintResult::Recreate;
         }
+        self.theme = data.theme;
         let rt = self.rt.as_ref().unwrap().clone();
         unsafe {
             rt.BeginDraw();
@@ -565,54 +672,58 @@ impl Renderer {
     fn draw_all(&mut self, rt: &ID2D1HwndRenderTarget, d: &PaintData) {
         unsafe {
             rt.Clear(Some(&D2D1_COLOR_F {
-                r: C_BG[0],
-                g: C_BG[1],
-                b: C_BG[2],
+                r: self.theme.bg[0],
+                g: self.theme.bg[1],
+                b: self.theme.bg[2],
                 a: 1.0,
             }));
         }
-        // 外边框
         self.stroke_round(
             rt,
             Rect::new(0.5, 0.5, W - 1.0, H - 1.0),
-            15.5,
-            C_BORDER,
+            11.0,
+            self.theme.border,
             1.0,
         );
 
         self.draw_search_bar(rt, d);
         match d.view {
-            View::Main => self.draw_main_list(rt, d),
+            View::Main => {
+                self.draw_main_list(rt, d);
+                self.draw_pinyin_sidebar(rt, d);
+            }
             View::Manage => self.draw_manage_list(rt, d),
         }
         self.draw_footer(rt, d);
     }
 
     fn draw_search_bar(&mut self, rt: &ID2D1HwndRenderTarget, d: &PaintData) {
-        // 搜索图标
         let active = !d.query.is_empty() || d.edit_buffer.is_some() || d.recording_hotkey;
-        let icon_c = if active { C_ACCENT } else { C_TEXT_MUTED };
+        let icon_c = if active {
+            self.theme.accent
+        } else {
+            self.theme.text_muted
+        };
         if let Some(brush) = &self.brush {
             self.set_color(icon_c);
             unsafe {
-                let _ = brush;
                 let ellipse = D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: 29.0, y: 33.0 },
-                    radiusX: 6.2,
-                    radiusY: 6.2,
+                    point: D2D_POINT_2F { x: 17.0, y: 28.0 },
+                    radiusX: 5.0,
+                    radiusY: 5.0,
                 };
                 let _ = rt.DrawEllipse(
                     &ellipse,
-                    self.brush.as_ref().unwrap(),
-                    1.7,
+                    brush,
+                    1.5,
                     None::<&windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle>,
                 );
             }
         }
-        self.line(rt, 33.6, 37.8, 38.6, 42.8, icon_c, 1.8);
+        self.line(rt, 20.8, 31.8, 25.0, 36.0, icon_c, 1.6);
 
-        let text_x = 52.0;
-        let right_limit = gear_rect().x - 12.0;
+        let text_x = 31.0;
+        let right_limit = gear_rect().x - 5.0;
         let text_w = right_limit - text_x;
 
         if let Some(prompt) = d.edit_prompt {
@@ -620,45 +731,60 @@ impl Renderer {
                 rt,
                 prompt,
                 &self.formats.prompt,
-                Rect::new(text_x, 8.0, text_w, 18.0),
-                C_ACCENT,
-                None,
+                Rect::new(text_x, 5.0, text_w, 15.0),
+                self.theme.accent,
+                Some(&self.formats.ellipsis_small),
             );
             let buf = d.edit_buffer.unwrap_or("");
             let display = format!("{buf}{}", d.composition);
-            let area = Rect::new(text_x, 28.0, text_w, 32.0);
-            self.draw_text(rt, &display, &self.formats.search, area, C_TEXT, None);
+            let area = Rect::new(text_x, 20.0, text_w, 33.0);
+            self.draw_text(rt, &display, &self.formats.search, area, self.theme.text, None);
             if !d.composition.is_empty() && !buf.is_empty() {
                 let cx = text_x + self.measure_text(buf, &self.formats.search);
-                let cw = self.measure_text(d.composition, &self.formats.search).min(text_x + text_w - cx);
+                let cw = self
+                    .measure_text(d.composition, &self.formats.search)
+                    .min(text_x + text_w - cx);
                 if cw > 0.0 {
-                    self.line(rt, cx, 57.0, cx + cw, 57.0, C_ACCENT, 1.2);
+                    self.line(rt, cx, 52.0, cx + cw, 52.0, self.theme.accent, 1.2);
                 }
             }
             if d.caret_on {
                 let w = self.caret_x(&display, &self.formats.search);
                 let cx = (text_x + w).min(text_x + text_w - 2.0);
-                self.line(rt, cx, 30.0, cx, 56.0, C_ACCENT, 1.6);
+                self.line(rt, cx, 22.0, cx, 52.0, self.theme.accent, 1.5);
             }
         } else if d.recording_hotkey {
             self.draw_text(
                 rt,
-                "请按下新的全局热键…（Esc 取消）",
-                &self.formats.search,
-                Rect::new(text_x, 0.0, text_w, SEARCH_H),
-                C_ACCENT,
+                "设置呼出方式",
+                &self.formats.prompt,
+                Rect::new(text_x, 6.0, text_w, 15.0),
+                self.theme.accent,
                 None,
+            );
+            let hint = if d.rec_mods != 0 {
+                format!("{} + …", mods_label(d.rec_mods))
+            } else {
+                "按组合键或双击鼠标键".to_string()
+            };
+            self.draw_text(
+                rt,
+                &hint,
+                &self.formats.small,
+                Rect::new(text_x, 23.0, text_w, 24.0),
+                self.theme.text_dim,
+                Some(&self.formats.ellipsis_small),
             );
         } else {
             let display = format!("{}{}", d.query, d.composition);
             if display.is_empty() {
                 self.draw_text(
                     rt,
-                    "输入名称或拼音首字母，如 wx / weixin",
+                    "搜索 / 拼音首字母",
                     &self.formats.placeholder,
                     Rect::new(text_x, 0.0, text_w, SEARCH_H),
-                    C_TEXT_MUTED,
-                    None,
+                    self.theme.text_muted,
+                    Some(&self.formats.ellipsis_small),
                 );
             } else {
                 self.draw_text(
@@ -666,58 +792,69 @@ impl Renderer {
                     &display,
                     &self.formats.search,
                     Rect::new(text_x, 0.0, text_w, SEARCH_H),
-                    C_TEXT,
+                    self.theme.text,
                     None,
                 );
                 if !d.composition.is_empty() {
                     let cx = text_x + self.measure_text(d.query, &self.formats.search);
-                    let cw = self.measure_text(d.composition, &self.formats.search).min(text_x + text_w - cx);
+                    let cw = self
+                        .measure_text(d.composition, &self.formats.search)
+                        .min(text_x + text_w - cx);
                     if cw > 0.0 {
-                        self.line(rt, cx, 48.0, cx + cw, 48.0, C_ACCENT, 1.2);
+                        self.line(rt, cx, 42.0, cx + cw, 42.0, self.theme.accent, 1.2);
                     }
                 }
             }
             if d.caret_on {
                 let w = self.caret_x(&display, &self.formats.search);
                 let cx = (text_x + w).min(text_x + text_w - 2.0);
-                self.line(rt, cx, 21.0, cx, 47.0, C_ACCENT, 1.6);
+                self.line(rt, cx, 19.0, cx, 45.0, self.theme.accent, 1.5);
             }
         }
 
         // 右上角按钮：管理 / 返回
         let gr = gear_rect();
-        let hovered = d.hover == Some(if d.view == View::Main {
-            HitAction::Gear
-        } else {
-            HitAction::Back
-        });
+        let hovered = d.hover
+            == Some(if d.view == View::Main {
+                HitAction::Gear
+            } else {
+                HitAction::Back
+            });
         self.fill_round(
             rt,
             gr,
-            8.0,
-            if hovered { C_BTN_HOVER } else { C_BTN_BG },
+            7.0,
+            if hovered {
+                self.theme.btn_hover
+            } else {
+                self.theme.btn_bg
+            },
         );
-        self.stroke_round(rt, gr, 8.0, C_BTN_BORDER, 1.0);
+        self.stroke_round(rt, gr, 7.0, self.theme.btn_border, 1.0);
         let label = match d.view {
             View::Main => "管理",
-            View::Manage => "← 返回",
+            View::Manage => "返回",
         };
         self.draw_text(
             rt,
             label,
             &self.formats.button,
             gr,
-            if hovered { C_TEXT } else { C_TEXT_DIM },
+            if hovered {
+                self.theme.text
+            } else {
+                self.theme.text_dim
+            },
             None,
         );
 
-        // 分隔线
-        self.fill_rect(rt, 0.0, SEARCH_H - 1.0, W, 1.0, C_DIVIDER);
+        self.fill_rect(rt, 0.0, SEARCH_H - 1.0, W, 1.0, self.theme.divider);
     }
 
     fn draw_scrollbar(
         &self,
         rt: &ID2D1HwndRenderTarget,
+        track_x: f32,
         top: f32,
         height: f32,
         total: usize,
@@ -727,14 +864,13 @@ impl Renderer {
         if total <= rows || rows == 0 {
             return;
         }
-        let track_x = W - 7.0;
         self.fill_round(
             rt,
-            Rect::new(track_x, top, 3.0, height),
-            1.5,
-            [0.18, 0.21, 0.27, 1.0],
+            Rect::new(track_x, top, 2.5, height),
+            1.25,
+            self.theme.scrollbar_track,
         );
-        let thumb_h = (height * rows as f32 / total as f32).max(26.0);
+        let thumb_h = (height * rows as f32 / total as f32).max(24.0);
         let max_scroll = (total - rows) as f32;
         let frac = if max_scroll > 0.0 {
             (scroll as f32 / max_scroll).clamp(0.0, 1.0)
@@ -744,9 +880,9 @@ impl Renderer {
         let y = top + (height - thumb_h) * frac;
         self.fill_round(
             rt,
-            Rect::new(track_x, y, 3.0, thumb_h),
-            1.5,
-            [0.42, 0.48, 0.60, 1.0],
+            Rect::new(track_x, y, 2.5, thumb_h),
+            1.25,
+            self.theme.scrollbar_thumb,
         );
     }
 
@@ -758,22 +894,22 @@ impl Renderer {
         top: f32,
         height: f32,
     ) {
-        let cy = top + height * 0.40;
+        let cy = top + height * 0.38;
         self.draw_text(
             rt,
             title,
             &self.formats.empty,
-            Rect::new(20.0, cy, W - 40.0, 30.0),
-            C_TEXT_DIM,
+            Rect::new(10.0, cy, W - 20.0, 26.0),
+            self.theme.text_dim,
             None,
         );
         self.draw_text(
             rt,
             hint,
             &self.formats.hint,
-            Rect::new(20.0, cy + 34.0, W - 40.0, 24.0),
-            C_TEXT_MUTED,
-            None,
+            Rect::new(10.0, cy + 28.0, W - 20.0, 22.0),
+            self.theme.text_muted,
+            Some(&self.formats.ellipsis_small),
         );
     }
 
@@ -783,15 +919,15 @@ impl Renderer {
                 self.draw_empty_state(
                     rt,
                     "正在建立索引…",
-                    "首次启动需要扫描开始菜单与桌面快捷方式",
+                    "首次启动正在扫描快捷方式",
                     MAIN_LIST_TOP,
                     MAIN_ROWS as f32 * MAIN_ROW_H,
                 );
             } else {
                 self.draw_empty_state(
                     rt,
-                    "没有找到任何程序",
-                    "按 Ctrl+, 进入管理，手动添加程序或网址",
+                    "没有找到程序",
+                    "按 Ctrl+, 进入管理添加",
                     MAIN_LIST_TOP,
                     MAIN_ROWS as f32 * MAIN_ROW_H,
                 );
@@ -801,8 +937,8 @@ impl Renderer {
         if d.results.is_empty() {
             self.draw_empty_state(
                 rt,
-                "没有找到匹配的程序",
-                "试试更短的首字母，或按 Esc 清空搜索",
+                "没有匹配项",
+                "试试更短的首字母或 Esc 清空",
                 MAIN_LIST_TOP,
                 MAIN_ROWS as f32 * MAIN_ROW_H,
             );
@@ -821,67 +957,77 @@ impl Renderer {
             let hovered = d.hover == Some(HitAction::MainRow(pos));
             let row = main_row_rect(vpos);
             if selected {
-                self.fill_round(rt, row, 10.0, C_SELECTED);
-                self.stroke_round(
-                    rt,
-                    row,
-                    10.0,
-                    [0.35, 0.56, 0.85, 0.55],
-                    1.0,
-                );
+                self.fill_round(rt, row, 8.0, self.theme.selected);
+                self.stroke_round(rt, row, 8.0, self.theme.selected_border, 1.0);
             } else if hovered {
-                self.fill_round(rt, row, 10.0, C_HOVER);
+                self.fill_round(rt, row, 8.0, self.theme.hover);
             }
-            // 序号
+            // 序号（1–9）
             if pos < 9 {
-                let badge = Rect::new(20.0, y + 11.0, 22.0, 22.0);
+                let badge = Rect::new(10.0, y + 12.0, 15.0, 18.0);
                 self.fill_round(
                     rt,
                     badge,
-                    6.0,
-                    if selected { C_BADGE_SEL } else { C_BADGE_BG },
+                    4.0,
+                    if selected {
+                        self.theme.badge_sel
+                    } else {
+                        self.theme.badge_bg
+                    },
                 );
                 self.draw_text(
                     rt,
                     &(pos + 1).to_string(),
                     &self.formats.badge,
                     badge,
-                    if selected { C_TEXT } else { C_TEXT_DIM },
+                    if selected {
+                        self.theme.accent_text
+                    } else {
+                        self.theme.text_dim
+                    },
                     None,
                 );
             }
             // 图标
-            let icon_rect = Rect::new(52.0, y + 6.0, 32.0, 32.0);
+            let icon_rect = Rect::new(29.0, y + 8.0, 26.0, 26.0);
             if !self.draw_icon(rt, entry, icon_rect.x, icon_rect.y, icon_rect.w, d.icons) {
-                self.draw_placeholder(rt, entry, icon_rect, 7.0, !entry.available);
+                self.draw_placeholder(rt, entry, icon_rect, 6.0, !entry.available);
             }
             // 名称
-            let name_color = if entry.available { C_TEXT } else { C_TEXT_MUTED };
+            let row_right = row.right();
+            let name_x = 60.0;
+            let avail = entry.available;
+            let name_w = if avail {
+                row_right - name_x - 4.0
+            } else {
+                row_right - name_x - 30.0
+            };
             self.draw_text(
                 rt,
                 &entry.name,
                 &self.formats.name,
-                Rect::new(94.0, y, W - 94.0 - 118.0, MAIN_ROW_H),
-                name_color,
+                Rect::new(name_x, y, name_w, MAIN_ROW_H),
+                if avail {
+                    self.theme.text
+                } else {
+                    self.theme.text_muted
+                },
                 Some(&self.formats.ellipsis_name),
             );
-            // 来源 / 状态
-            let (src_text, src_color) = if !entry.available {
-                ("路径失效", C_CHIP_TEXT)
-            } else {
-                (entry.source.label(), C_TEXT_MUTED)
-            };
-            self.draw_text(
-                rt,
-                src_text,
-                &self.formats.small_right,
-                Rect::new(W - 118.0, y, 96.0, MAIN_ROW_H),
-                src_color,
-                None,
-            );
+            if !avail {
+                self.draw_text(
+                    rt,
+                    "失效",
+                    &self.formats.small_right,
+                    Rect::new(row_right - 30.0, y, 26.0, MAIN_ROW_H),
+                    self.theme.chip_text,
+                    None,
+                );
+            }
         }
         self.draw_scrollbar(
             rt,
+            W - 25.0,
             MAIN_LIST_TOP + 4.0,
             MAIN_ROWS as f32 * MAIN_ROW_H - 8.0,
             d.results.len(),
@@ -890,13 +1036,50 @@ impl Renderer {
         );
     }
 
-    fn draw_chip(&self, rt: &ID2D1HwndRenderTarget, rect: Rect, text: &str, bg: Color, fg: Color) {
-        self.fill_round(rt, rect, 6.0, bg);
-        self.draw_text(rt, text, &self.formats.small, rect, fg, None);
+    fn draw_pinyin_sidebar(&self, rt: &ID2D1HwndRenderTarget, d: &PaintData) {
+        if d.results.is_empty() {
+            return;
+        }
+        let mut avail = [false; SIDEBAR_LETTERS];
+        for &i in d.results {
+            if let Some(e) = d.entries.get(i as usize) {
+                avail[entry_letter_index(e)] = true;
+            }
+        }
+        let current = d
+            .results
+            .get(d.selected)
+            .and_then(|&i| d.entries.get(i as usize))
+            .map(entry_letter_index);
+        for i in 0..SIDEBAR_LETTERS {
+            let r = sidebar_letter_rect(i);
+            let active = if d.sidebar_drag {
+                d.sidebar_hover == Some(i)
+            } else {
+                current == Some(i) && avail[i]
+            };
+            let hovered = d.hover == Some(HitAction::SidebarLetter(i));
+            if active {
+                let pill = Rect::new(r.x + 0.5, r.y + 0.8, r.w - 1.0, r.h - 1.6);
+                self.fill_round(rt, pill, 4.5, self.theme.sidebar_pill);
+            } else if hovered {
+                let pill = Rect::new(r.x + 0.5, r.y + 0.8, r.w - 1.0, r.h - 1.6);
+                self.fill_round(rt, pill, 4.5, self.theme.hover);
+            }
+            let color = if active {
+                self.theme.accent_text
+            } else if avail[i] {
+                self.theme.text_dim
+            } else {
+                rgba(self.theme.text_muted, 0.55)
+            };
+            let label = SIDEBAR_INDEX_CHARS[i].to_string();
+            self.draw_text(rt, &label, &self.formats.sidebar, r, color, None);
+        }
     }
 
     fn draw_manage_list(&mut self, rt: &ID2D1HwndRenderTarget, d: &PaintData) {
-        // 工具栏（两行）
+        // 工具栏（窄版网格）
         for (action, x, w, y) in TOOLBAR_ITEMS {
             let rect = toolbar_btn_rect(x, w, y);
             let hovered = d.hover == Some(HitAction::Toolbar(action));
@@ -909,14 +1092,22 @@ impl Renderer {
             self.fill_round(
                 rt,
                 rect,
-                8.0,
-                if hovered { C_BTN_HOVER } else { C_BTN_BG },
+                6.0,
+                if hovered {
+                    self.theme.btn_hover
+                } else {
+                    self.theme.btn_bg
+                },
             );
             self.stroke_round(
                 rt,
                 rect,
-                8.0,
-                if is_rec || is_on { C_ACCENT } else { C_BTN_BORDER },
+                6.0,
+                if is_rec || is_on {
+                    self.theme.accent
+                } else {
+                    self.theme.btn_border
+                },
                 1.0,
             );
             let label = match action {
@@ -924,17 +1115,13 @@ impl Renderer {
                 ToolbarAction::AddUrl => "+ 添加网址".to_string(),
                 ToolbarAction::Hotkey => {
                     if d.recording_hotkey {
-                        let preview = if d.rec_mods == 0 {
-                            "按下组合键…".to_string()
+                        if d.rec_mods == 0 {
+                            "呼出: 请按…".to_string()
                         } else {
-                            format!("{} + …", mods_label(d.rec_mods))
-                        };
-                        format!("热键: {preview}")
+                            format!("呼出: {} + …", mods_label(d.rec_mods))
+                        }
                     } else {
-                        format!(
-                            "热键: {}",
-                            crate::discovery::hotkey_label(d.config.hotkey.mods, d.config.hotkey.vk)
-                        )
+                        format!("呼出: {}", d.config.trigger.label())
                     }
                 }
                 ToolbarAction::Autostart => {
@@ -964,11 +1151,11 @@ impl Renderer {
                 }
             };
             let color = if is_rec || is_on {
-                C_ACCENT
+                self.theme.accent
             } else if hovered {
-                C_TEXT
+                self.theme.text
             } else {
-                C_TEXT_DIM
+                self.theme.text_dim
             };
             self.draw_text(rt, &label, &self.formats.button, rect, color, None);
         }
@@ -981,18 +1168,15 @@ impl Renderer {
             rt,
             scan_hint,
             &self.formats.small,
-            Rect::new(438.0, 106.0, 226.0, 28.0),
-            C_TEXT_MUTED,
+            Rect::new(8.0, 211.0, W - 16.0, 16.0),
+            self.theme.text_muted,
             Some(&self.formats.ellipsis_small),
         );
-        self.fill_rect(rt, 0.0, MANAGE_LIST_TOP - 6.0, W, 1.0, C_DIVIDER);
+        self.fill_rect(rt, 0.0, MANAGE_LIST_TOP - 4.0, W, 1.0, self.theme.divider);
 
         if d.manage_results.is_empty() {
             let (title, hint) = if d.entries.is_empty() {
-                (
-                    "还没有可管理的项目",
-                    "点击上方「+ 添加程序」或「+ 添加网址」，也可以等待索引完成",
-                )
+                ("还没有可管理的项目", "点击上方「+ 添加程序」")
             } else {
                 ("没有匹配的项目", "按 Esc 清空搜索条件")
             };
@@ -1020,75 +1204,57 @@ impl Renderer {
             let hovered_row = d.hover == Some(HitAction::ManageRow(pos));
             let row = manage_row_rect(vpos);
             if selected {
-                self.fill_round(rt, row, 9.0, C_SELECTED);
+                self.fill_round(rt, row, 8.0, self.theme.selected);
             } else if hovered_row {
-                self.fill_round(rt, row, 9.0, C_HOVER);
+                self.fill_round(rt, row, 8.0, self.theme.hover);
             }
-            // 图标 24
-            let icon_rect = Rect::new(20.0, y + 9.0, 24.0, 24.0);
-            if !self.draw_icon(rt, entry, icon_rect.x, icon_rect.y, 24.0, d.icons) {
-                self.draw_placeholder(rt, entry, icon_rect, 6.0, hidden || !entry.available);
+            let icon_rect = Rect::new(11.0, y + 7.0, 22.0, 22.0);
+            if !self.draw_icon(rt, entry, icon_rect.x, icon_rect.y, 22.0, d.icons) {
+                self.draw_placeholder(rt, entry, icon_rect, 5.0, hidden || !entry.available);
             }
-            let manual = entry.manual;
-            let (name_w, src_rect) = if manual {
-                (316.0, Rect::new(374.0, y, 96.0, MANAGE_ROW_H))
+            let name_color = if hidden || !entry.available {
+                self.theme.text_muted
             } else {
-                (382.0, Rect::new(440.0, y, 92.0, MANAGE_ROW_H))
-            };
-            let name_color = if hidden {
-                C_TEXT_MUTED
-            } else if entry.available {
-                C_TEXT
-            } else {
-                C_TEXT_MUTED
+                self.theme.text
             };
             self.draw_text(
                 rt,
                 &entry.name,
                 &self.formats.name,
-                Rect::new(54.0, y, name_w, MANAGE_ROW_H),
+                Rect::new(39.0, y + 3.0, W - 47.0, 22.0),
                 name_color,
                 Some(&self.formats.ellipsis_name),
             );
-            if hidden {
-                let chip = if manual {
-                    Rect::new(378.0, y + 10.0, 54.0, 22.0)
-                } else {
-                    Rect::new(456.0, y + 10.0, 54.0, 22.0)
-                };
-                self.draw_chip(rt, chip, "已隐藏", C_CHIP_BG, C_CHIP_TEXT);
+            let (status_text, status_color) = if hidden {
+                ("已隐藏", self.theme.chip_text)
             } else if !entry.available {
-                let chip = if manual {
-                    Rect::new(378.0, y + 10.0, 54.0, 22.0)
-                } else {
-                    Rect::new(456.0, y + 10.0, 54.0, 22.0)
-                };
-                self.draw_chip(rt, chip, "失效", C_CHIP_BG, C_CHIP_TEXT);
+                ("失效", self.theme.chip_text)
             } else {
-                self.draw_text(
-                    rt,
-                    entry.source.label(),
-                    &self.formats.small,
-                    src_rect,
-                    C_TEXT_MUTED,
-                    None,
-                );
-            }
+                (entry.source.label(), self.theme.text_muted)
+            };
+            self.draw_text(
+                rt,
+                status_text,
+                &self.formats.small,
+                Rect::new(39.0, y + 26.0, 52.0, 18.0),
+                status_color,
+                Some(&self.formats.ellipsis_small),
+            );
             // 行内按钮
-            for (action, rect) in manage_row_buttons(vpos, manual) {
+            for (action, rect) in manage_row_buttons(vpos, entry.manual) {
                 let hovered = d.hover == Some(HitAction::RowButton(pos, action));
                 let is_delete = action == RowAction::Delete;
                 let bg = if hovered {
                     if is_delete {
-                        C_DANGER_BG
+                        self.theme.danger_bg
                     } else {
-                        C_BTN_HOVER
+                        self.theme.btn_hover
                     }
                 } else {
-                    C_BTN_BG
+                    self.theme.btn_bg
                 };
-                self.fill_round(rt, rect, 6.0, bg);
-                self.stroke_round(rt, rect, 6.0, C_BTN_BORDER, 1.0);
+                self.fill_round(rt, rect, 5.0, bg);
+                self.stroke_round(rt, rect, 5.0, self.theme.btn_border, 1.0);
                 let label = match action {
                     RowAction::Alias => "别名",
                     RowAction::ToggleHide => {
@@ -1103,20 +1269,21 @@ impl Renderer {
                 };
                 let color = if is_delete {
                     if hovered {
-                        C_DANGER_TEXT
+                        self.theme.danger_text
                     } else {
-                        C_TEXT_DIM
+                        self.theme.text_dim
                     }
                 } else if hovered {
-                    C_TEXT
+                    self.theme.text
                 } else {
-                    C_TEXT_DIM
+                    self.theme.text_dim
                 };
                 self.draw_text(rt, label, &self.formats.button, rect, color, None);
             }
         }
         self.draw_scrollbar(
             rt,
+            W - 5.0,
             MANAGE_LIST_TOP + 4.0,
             MANAGE_ROWS as f32 * MANAGE_ROW_H - 8.0,
             d.manage_results.len(),
@@ -1126,31 +1293,30 @@ impl Renderer {
     }
 
     fn draw_footer(&self, rt: &ID2D1HwndRenderTarget, d: &PaintData) {
-        self.fill_rect(rt, 0.0, FOOTER_TOP, W, 1.0, C_DIVIDER);
-        let hint = match d.view {
-            View::Main => "↑↓ 选择   Enter 启动   1–9 快速启动   Esc 收起",
-            View::Manage => "↑↓ 选择   Enter 隐藏/恢复   Esc 返回   Del 删除手动项",
-        };
-        let hint_w = if d.status.is_empty() { W - 190.0 } else { 420.0 };
-        self.draw_text(
-            rt,
-            hint,
-            &self.formats.footer,
-            Rect::new(20.0, FOOTER_TOP, hint_w, H - FOOTER_TOP),
-            C_TEXT_MUTED,
-            None,
-        );
+        self.fill_rect(rt, 0.0, FOOTER_TOP, W, 1.0, self.theme.divider);
         if !d.status.is_empty() {
             self.draw_text(
                 rt,
                 d.status,
-                &self.formats.footer_right,
-                Rect::new(W - 300.0, FOOTER_TOP, 282.0, H - FOOTER_TOP),
-                C_CHIP_TEXT,
+                &self.formats.footer,
+                Rect::new(8.0, FOOTER_TOP, W - 16.0, H - FOOTER_TOP),
+                self.theme.chip_text,
                 Some(&self.formats.ellipsis_small),
             );
             return;
         }
+        let hint = match d.view {
+            View::Main => "↑↓ 选择 · Enter 启动 · Esc 收起",
+            View::Manage => "Enter 隐藏/恢复 · Esc 返回",
+        };
+        self.draw_text(
+            rt,
+            hint,
+            &self.formats.footer,
+            Rect::new(8.0, FOOTER_TOP, W - 64.0, H - FOOTER_TOP),
+            self.theme.text_muted,
+            Some(&self.formats.ellipsis_small),
+        );
         let right = match d.view {
             View::Main => {
                 if d.query.trim().is_empty() {
@@ -1159,18 +1325,14 @@ impl Renderer {
                     format!("找到 {} 项", d.results.len())
                 }
             }
-            View::Manage => format!(
-                "共 {} 项 · 已隐藏 {}",
-                d.entries.len(),
-                d.hidden.len()
-            ),
+            View::Manage => format!("{} 项", d.entries.len()),
         };
         self.draw_text(
             rt,
             &right,
             &self.formats.footer_right,
-            Rect::new(W - 250.0, FOOTER_TOP, 232.0, H - FOOTER_TOP),
-            C_TEXT_MUTED,
+            Rect::new(W - 58.0, FOOTER_TOP, 50.0, H - FOOTER_TOP),
+            self.theme.text_muted,
             None,
         );
     }

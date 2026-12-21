@@ -99,7 +99,7 @@ pub fn stable_hash(s: &str) -> u64 {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HotkeyConfig {
     pub mods: u32,
     pub vk: u32,
@@ -110,6 +110,68 @@ impl Default for HotkeyConfig {
         Self {
             mods: MOD_CONTROL | MOD_ALT,
             vk: VK_SPACE,
+        }
+    }
+}
+
+/// 支持双击呼出的鼠标按键
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MouseButton {
+    Middle,
+    Back,
+    Forward,
+    Right,
+}
+
+impl MouseButton {
+    pub fn label(self) -> &'static str {
+        match self {
+            MouseButton::Middle => "鼠标中键",
+            MouseButton::Back => "侧键 1",
+            MouseButton::Forward => "侧键 2",
+            MouseButton::Right => "鼠标右键",
+        }
+    }
+
+    /// 与平台层钩子使用的按键编号一致（0 表示禁用）
+    pub fn code(self) -> u8 {
+        match self {
+            MouseButton::Middle => 1,
+            MouseButton::Back => 2,
+            MouseButton::Forward => 3,
+            MouseButton::Right => 4,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(MouseButton::Middle),
+            2 => Some(MouseButton::Back),
+            3 => Some(MouseButton::Forward),
+            4 => Some(MouseButton::Right),
+            _ => None,
+        }
+    }
+}
+
+/// 快捷呼出方式：全局热键，或双击鼠标按键（默认双击中键）
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TriggerConfig {
+    Hotkey(HotkeyConfig),
+    DoubleClick(MouseButton),
+}
+
+impl Default for TriggerConfig {
+    fn default() -> Self {
+        Self::DoubleClick(MouseButton::Middle)
+    }
+}
+
+impl TriggerConfig {
+    pub fn label(&self) -> String {
+        match self {
+            TriggerConfig::Hotkey(h) => crate::discovery::hotkey_label(h.mods, h.vk),
+            TriggerConfig::DoubleClick(b) => format!("双击{}", b.label()),
         }
     }
 }
@@ -134,6 +196,9 @@ pub struct ManualEntry {
 pub struct Config {
     pub version: u32,
     pub hotkey: HotkeyConfig,
+    /// 当前呼出方式（旧配置缺少该字段时默认双击鼠标中键）
+    #[serde(default)]
+    pub trigger: TriggerConfig,
     pub autostart: bool,
     #[serde(default)]
     pub hidden_ids: Vec<u64>,
@@ -157,6 +222,7 @@ impl Default for Config {
         Self {
             version: CONFIG_VERSION,
             hotkey: HotkeyConfig::default(),
+            trigger: TriggerConfig::default(),
             autostart: true,
             hidden_ids: Vec::new(),
             manual: Vec::new(),
@@ -177,6 +243,12 @@ impl Config {
             self.hotkey = HotkeyConfig::default();
         }
         self.hotkey.mods &= MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN;
+        if let TriggerConfig::Hotkey(h) = &mut self.trigger {
+            if h.vk == 0 {
+                h.vk = VK_SPACE;
+            }
+            h.mods &= MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN;
+        }
         let mut seen = std::collections::HashSet::new();
         self.hidden_ids.retain(|id| seen.insert(*id));
         // 手动项 ID 必须非零且唯一

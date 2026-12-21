@@ -5,9 +5,9 @@ use crate::discovery::{
 use crate::icon::IconImage;
 use crate::layout::*;
 use crate::model::*;
-use crate::pinyin_index::SearchCache;
+use crate::pinyin_index::{entry_letter_index, SearchCache};
 use crate::platform::{self, TrayCommand};
-use crate::render::{PaintData, PaintResult, Renderer};
+use crate::render::{PaintData, PaintResult, Renderer, Theme};
 use crate::workers::{self, EventSink, IconRequest, ScanCmd, WorkerEvent};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -21,13 +21,14 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
     CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR, HIMC, IME_COMPOSITION_STRING,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, GetClientRect, KillTimer, LoadCursorW, PostQuitMessage,
-    SetCursor, SetForegroundWindow, SetTimer, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SHOWWINDOW,
-    WM_SIZE, WM_TIMER, IDC_HAND,
+    SetCursor, SetForegroundWindow, SetTimer, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
+    WM_THEMECHANGED, WM_TIMER, WM_XBUTTONDOWN, IDC_HAND,
 };
 
 pub const TIMER_CARET: usize = 1;
@@ -126,6 +127,12 @@ pub struct App {
     edit: Option<EditState>,
     recording_hotkey: bool,
     rec_mods: u32,
+    rec_mouse_btn: u8,
+    rec_mouse_ms: Option<Instant>,
+    mouse_hook_ok: bool,
+    sidebar_drag: bool,
+    sidebar_hover: Option<usize>,
+    theme: Theme,
     suppress_deactivate: bool,
     visible: bool,
     exiting: bool,
@@ -379,6 +386,7 @@ impl App {
         events: Arc<Mutex<Vec<WorkerEvent>>>,
         sink: EventSink,
         hotkey_ok: bool,
+        mouse_hook_ok: bool,
     ) -> Box<Self> {
         let hidden: HashSet<u64> = config.hidden_ids.iter().copied().collect();
         let entries = Arc::new(initial_entries);
@@ -412,6 +420,12 @@ impl App {
             edit: None,
             recording_hotkey: false,
             rec_mods: 0,
+            rec_mouse_btn: 0,
+            rec_mouse_ms: None,
+            mouse_hook_ok,
+            sidebar_drag: false,
+            sidebar_hover: None,
+            theme: Theme::system(),
             suppress_deactivate: false,
             visible: false,
             exiting: false,
@@ -456,6 +470,9 @@ impl App {
         self.hover = None;
         self.mouse = (-1.0, -1.0);
         self.caret_on = true;
+        self.sidebar_drag = false;
+        self.sidebar_hover = None;
+        self.theme = Theme::system();
         self.refresh_lists(true);
     }
 
@@ -481,6 +498,13 @@ impl App {
         self.edit = None;
         self.composition.clear();
         self.caret_on = false;
+        if self.sidebar_drag {
+            self.sidebar_drag = false;
+            self.sidebar_hover = None;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         unsafe {
             KillTimer(self.hwnd, TIMER_CARET);
         }
@@ -634,6 +658,12 @@ impl App {
             for pos in self.scroll..end {
                 let vpos = pos - self.scroll;
                 self.hits.push((main_row_rect(vpos), HitAction::MainRow(pos)));
+            }
+            if !self.results.is_empty() {
+                for i in 0..SIDEBAR_LETTERS {
+                    self.hits
+                        .push((sidebar_letter_rect(i), HitAction::SidebarLetter(i)));
+                }
             }
         } else {
             self.hits.push((gear_rect(), HitAction::Back));
@@ -842,11 +872,29 @@ impl App {
         self.edit = None;
         self.composition.clear();
         self.rec_mods = 0;
+        self.rec_mouse_btn = 0;
+        self.rec_mouse_ms = None;
         self.recording_hotkey = true;
         self.caret_on = false;
+        // 录制期间停用当前呼出方式，避免误触发
         platform::unregister_hotkey(self.hwnd);
-        self.set_status("请按下新的热键组合，Esc 取消");
+        platform::set_mouse_trigger(None);
+        self.set_status("按下组合键，或双击鼠标中键/侧键，Esc 取消");
         self.invalidate();
+    }
+
+    fn apply_trigger_registration(&mut self, trigger: TriggerConfig) {
+        match trigger {
+            TriggerConfig::Hotkey(h) => {
+                platform::set_mouse_trigger(None);
+                self.hotkey_ok = platform::register_hotkey(self.hwnd, h.mods, h.vk);
+            }
+            TriggerConfig::DoubleClick(b) => {
+                platform::unregister_hotkey(self.hwnd);
+                platform::set_mouse_trigger(Some(b));
+                self.hotkey_ok = true;
+            }
+        }
     }
 
     fn cancel_recording(&mut self, show_status: bool) {
@@ -855,33 +903,99 @@ impl App {
         }
         self.recording_hotkey = false;
         self.rec_mods = 0;
-        let rt = platform::register_hotkey(self.hwnd, self.config.hotkey.mods, self.config.hotkey.vk);
-        self.hotkey_ok = rt;
+        self.rec_mouse_btn = 0;
+        self.rec_mouse_ms = None;
+        self.apply_trigger_registration(self.config.trigger);
         self.caret_on = true;
         if show_status {
-            self.set_status("已取消修改热键");
+            self.set_status("已取消修改呼出方式");
         }
         self.invalidate();
     }
 
     fn apply_new_hotkey(&mut self, mods: u32, vk: u32) {
-        let old = self.config.hotkey.clone();
         if platform::register_hotkey(self.hwnd, mods, vk) {
+            platform::set_mouse_trigger(None);
             self.config.hotkey = HotkeyConfig { mods, vk };
+            self.config.trigger = TriggerConfig::Hotkey(self.config.hotkey);
             self.save_config();
             self.recording_hotkey = false;
             self.rec_mods = 0;
+            self.rec_mouse_btn = 0;
+            self.rec_mouse_ms = None;
             self.hotkey_ok = true;
             self.caret_on = true;
             let label = hotkey_label(mods, vk);
-            self.set_status(format!("热键已更新为：{label}"));
+            self.set_status(format!("呼出方式已更新为：{label}"));
         } else {
-            let _ = platform::register_hotkey(self.hwnd, old.mods, old.vk);
             self.recording_hotkey = false;
             self.rec_mods = 0;
+            self.rec_mouse_btn = 0;
+            self.rec_mouse_ms = None;
             self.caret_on = true;
+            self.apply_trigger_registration(self.config.trigger);
             self.set_status("该组合键已被系统或其他程序占用，请换一个");
         }
+        self.invalidate();
+    }
+
+    fn apply_new_mouse_trigger(&mut self, button: MouseButton) {
+        if !self.mouse_hook_ok {
+            self.set_status("鼠标呼出监听不可用，请改用组合键");
+            self.invalidate();
+            return;
+        }
+        platform::unregister_hotkey(self.hwnd);
+        platform::set_mouse_trigger(Some(button));
+        self.config.trigger = TriggerConfig::DoubleClick(button);
+        self.save_config();
+        self.recording_hotkey = false;
+        self.rec_mods = 0;
+        self.rec_mouse_btn = 0;
+        self.rec_mouse_ms = None;
+        self.hotkey_ok = true;
+        self.caret_on = true;
+        self.set_status(format!("呼出方式已更新为：双击{}", button.label()));
+        self.invalidate();
+    }
+
+    fn record_mouse_click(&mut self, button: u8) {
+        let interval = unsafe { GetDoubleClickTime().max(150) } as u64;
+        let now = Instant::now();
+        if self.rec_mouse_btn == button {
+            if let Some(t) = self.rec_mouse_ms {
+                if now.duration_since(t).as_millis() as u64 <= interval {
+                    self.rec_mouse_btn = 0;
+                    self.rec_mouse_ms = None;
+                    if let Some(b) = MouseButton::from_code(button) {
+                        self.apply_new_mouse_trigger(b);
+                    }
+                    return;
+                }
+            }
+        }
+        self.rec_mouse_btn = button;
+        self.rec_mouse_ms = Some(now);
+        let name = MouseButton::from_code(button)
+            .map(|b| b.label())
+            .unwrap_or("鼠标键");
+        self.set_status(format!("再次双击{}确认（Esc 取消）", name));
+        self.invalidate();
+    }
+
+    fn jump_to_letter(&mut self, idx: usize) {
+        let Some(first) = self.results.iter().position(|&ei| {
+            self.entries
+                .get(ei as usize)
+                .map(|e| entry_letter_index(e) == idx)
+                .unwrap_or(false)
+        }) else {
+            return;
+        };
+        let max_scroll = self.results.len().saturating_sub(MAIN_ROWS);
+        self.selected = first;
+        self.scroll = first.min(max_scroll);
+        self.rebuild_hits();
         self.invalidate();
     }
 
@@ -1082,7 +1196,7 @@ impl App {
                     .unwrap_or_default();
                 self.start_edit(
                     EditTarget::Alias { entry_id: entry.id },
-                    format!("为「{}」设置搜索别名（留空清除），Enter 保存，Esc 取消", entry.name),
+                    "搜索别名（留空清除）".to_string(),
                     cur,
                 );
             }
@@ -1093,7 +1207,7 @@ impl App {
                     let manual_id = self.config.manual[idx].id;
                     self.start_edit(
                         EditTarget::Rename { manual_id },
-                        format!("修改「{}」的显示名称，Enter 保存，Esc 取消", entry.name),
+                        "新的显示名称（Enter 保存）".to_string(),
                         cur,
                     );
                 }
@@ -1354,6 +1468,9 @@ impl App {
                         snapshot_ready: self.snapshot_ready,
                         config: &self.config,
                         icons: &self.icons,
+                        theme: self.theme,
+                        sidebar_drag: self.sidebar_drag,
+                        sidebar_hover: self.sidebar_hover,
                     };
                     match r.paint(&data) {
                         PaintResult::Ok => {}
@@ -1464,16 +1581,26 @@ impl App {
             WM_MOUSEMOVE => {
                 let (x, y) = self.lp_to_design(lparam);
                 self.mouse = (x, y);
-                let new_hover = self.hit_at(x, y);
-                if let Some(HitAction::MainRow(pos)) = new_hover {
-                    if self.view == View::Main && self.selected != pos {
-                        self.selected = pos;
+                if self.sidebar_drag {
+                    let idx = sidebar_letter_at(y);
+                    if self.sidebar_hover != Some(idx) {
+                        self.sidebar_hover = Some(idx);
+                        self.jump_to_letter(idx);
+                    }
+                    self.hover = Some(HitAction::SidebarLetter(idx));
+                    dirty = true;
+                } else {
+                    let new_hover = self.hit_at(x, y);
+                    if let Some(HitAction::MainRow(pos)) = new_hover {
+                        if self.view == View::Main && self.selected != pos {
+                            self.selected = pos;
+                            dirty = true;
+                        }
+                    }
+                    if self.hover != new_hover {
+                        self.hover = new_hover;
                         dirty = true;
                     }
-                }
-                if self.hover != new_hover {
-                    self.hover = new_hover;
-                    dirty = true;
                 }
             }
             WM_MOUSELEAVE => {
@@ -1486,6 +1613,21 @@ impl App {
             WM_LBUTTONDOWN => {
                 let (x, y) = self.lp_to_design(lparam);
                 self.mouse = (x, y);
+                if self.view == View::Main
+                    && pinyin_sidebar_rect().contains(x, y)
+                    && !self.results.is_empty()
+                {
+                    let idx = sidebar_letter_at(y);
+                    self.sidebar_drag = true;
+                    self.sidebar_hover = Some(idx);
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                    self.jump_to_letter(idx);
+                    self.hover = Some(HitAction::SidebarLetter(idx));
+                    self.invalidate();
+                    return (LRESULT(0), Deferred::None);
+                }
                 let hit = self.hit_at(x, y);
                 self.hover = hit;
                 match hit {
@@ -1511,6 +1653,7 @@ impl App {
                             deferred = Deferred::LaunchAndHide(ei);
                         }
                     }
+                    Some(HitAction::SidebarLetter(_)) => {}
                     Some(HitAction::ManageRow(pos)) => {
                         self.manage_selected = pos;
                         dirty = true;
@@ -1528,11 +1671,10 @@ impl App {
                             ToolbarAction::AddProgram => deferred = Deferred::PickFiles,
                             ToolbarAction::AddUrl => {
                                 self.start_edit(
-                                    EditTarget::AddUrl,
-                                    "输入网址（如 https://example.com），Enter 保存，Esc 取消"
-                                        .to_string(),
-                                    String::new(),
-                                );
+                    EditTarget::AddUrl,
+                    "输入网址（Enter 保存）".to_string(),
+                    String::new(),
+                );
                             }
                             ToolbarAction::Hotkey => {
                                 if self.recording_hotkey {
@@ -1551,6 +1693,52 @@ impl App {
                     None => {
                         dirty = true;
                     }
+                }
+            }
+            WM_LBUTTONUP => {
+                if self.sidebar_drag {
+                    self.sidebar_drag = false;
+                    self.sidebar_hover = None;
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    self.hover = self.hit_at(self.mouse.0, self.mouse.1);
+                    dirty = true;
+                }
+            }
+            WM_CAPTURECHANGED => {
+                if self.sidebar_drag {
+                    self.sidebar_drag = false;
+                    self.sidebar_hover = None;
+                    dirty = true;
+                }
+            }
+            WM_MBUTTONDOWN => {
+                if self.recording_hotkey {
+                    self.record_mouse_click(MouseButton::Middle.code());
+                    result = LRESULT(0);
+                }
+            }
+            WM_RBUTTONDOWN => {
+                if self.recording_hotkey {
+                    self.record_mouse_click(MouseButton::Right.code());
+                    result = LRESULT(0);
+                }
+            }
+            WM_XBUTTONDOWN => {
+                if self.recording_hotkey {
+                    let xb = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                    let code = if xb == 1 {
+                        MouseButton::Back.code()
+                    } else if xb == 2 {
+                        MouseButton::Forward.code()
+                    } else {
+                        0
+                    };
+                    if code != 0 {
+                        self.record_mouse_click(code);
+                    }
+                    result = LRESULT(0);
                 }
             }
             WM_RBUTTONUP => {}
@@ -1835,6 +2023,15 @@ impl App {
                     }
                 }
             }
+            platform::WM_APP_MOUSE_TRIGGER => {
+                if !self.recording_hotkey && platform::is_desktop_foreground() {
+                    deferred = if self.visible {
+                        Deferred::Hide
+                    } else {
+                        Deferred::Show
+                    };
+                }
+            }
             platform::WM_APP_SHOW => {
                 if !self.visible {
                     deferred = Deferred::Show;
@@ -1854,6 +2051,10 @@ impl App {
             }
             platform::WM_APP_WORKER => {
                 self.drain_worker_events();
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                self.theme = Theme::system();
+                dirty = true;
             }
             WM_POWERBROADCAST => {
                 let ev = wparam.0 as u32;
@@ -1877,6 +2078,7 @@ impl App {
                     KillTimer(hwnd, TIMER_CARET);
                     KillTimer(hwnd, TIMER_REFRESH);
                     platform::remove_tray_icon(hwnd);
+                    platform::uninstall_mouse_hook();
                     PostQuitMessage(0);
                 }
             }

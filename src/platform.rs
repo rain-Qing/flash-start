@@ -1,8 +1,10 @@
-use crate::model::LaunchTarget;
+use crate::model::{LaunchTarget, MouseButton};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use windows::core::{w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    BOOL, CloseHandle, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM, ERROR_ALREADY_EXISTS,
+    BOOL, CloseHandle, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    ERROR_ALREADY_EXISTS,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, GetMonitorInfoW, HBRUSH, HMONITOR, MonitorFromPoint, SetWindowRgn, MONITORINFO,
@@ -14,17 +16,19 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    REG_SZ, REG_VALUE_TYPE,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
+    GetDoubleClickTime, RegisterHotKey, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
 use windows::Win32::UI::Shell::{
     ApplicationActivationManager, IFileOpenDialog, ShellExecuteExW, Shell_NotifyIconW,
@@ -34,20 +38,27 @@ use windows::Win32::UI::Shell::{
     SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DestroyMenu,
-    FindWindowW, GetCursorPos, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, RegisterClassExW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TrackPopupMenu,
-    WNDCLASSEXW, WNDPROC, WINDOW_EX_STYLE,
-    WINDOW_STYLE, CS_HREDRAW, CS_VREDRAW, HCURSOR, HICON, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION,
-    LR_DEFAULTCOLOR, LWA_ALPHA, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_CLIPCHILDREN,
+    AppendMenuW, BringWindowToTop, CallNextHookEx, CreateIconFromResourceEx,
+    CreatePopupMenu, CreateWindowExW, DestroyMenu, FindWindowW, GetClassNameW, GetCursorPos,
+    GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowThreadProcessId, LoadCursorW,
+    LoadIconW, MessageBoxW, PostMessageW, RegisterClassExW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TrackPopupMenu,
+    UnhookWindowsHookEx, WNDCLASSEXW, WNDPROC, WINDOW_EX_STYLE, WINDOW_STYLE, CS_HREDRAW,
+    CS_VREDRAW, HCURSOR, HHOOK, HICON, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, LR_DEFAULTCOLOR,
+    LWA_ALPHA, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MSLLHOOKSTRUCT, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WH_MOUSE_LL, WM_APP, WM_NULL, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_CLIPCHILDREN,
 };
 pub const WINDOW_CLASS: PCWSTR = w!("FlashStartMainWindow");
 pub const WM_APP_SHOW: u32 = WM_APP + 10;
 pub const WM_APP_WORKER: u32 = WM_APP + 11;
 pub const WM_APP_TRAY: u32 = WM_APP + 12;
+pub const WM_APP_MOUSE_TRIGGER: u32 = WM_APP + 13;
+
+const WM_MBUTTONDOWN_NUM: u32 = 0x0207;
+const WM_RBUTTONDOWN_NUM: u32 = 0x0204;
+const WM_XBUTTONDOWN_NUM: u32 = 0x020B;
 pub const TRAY_ID: u32 = 1;
 pub const HOTKEY_ID: i32 = 1;
 
@@ -277,7 +288,7 @@ pub struct ShowInfo {
     pub height_px: i32,
 }
 
-/// 将主窗口显示在鼠标所在显示器的工作区中央偏上位置。
+/// 将主窗口直接显示在鼠标所在位置（居中于光标，并限制在显示器工作区内）。
 pub fn show_main_window(hwnd: HWND, design_w: f32, design_h: f32) -> ShowInfo {
     unsafe {
         let mut pt = POINT::default();
@@ -304,12 +315,10 @@ pub fn show_main_window(hwnd: HWND, design_w: f32, design_h: f32) -> ShowInfo {
         let scale = (dpi_x as f32 / 96.0).clamp(0.75, 3.0);
         let w_px = (design_w * scale).round() as i32;
         let h_px = (design_h * scale).round() as i32;
-        let work_w = work.right - work.left;
-        let work_h = work.bottom - work.top;
-        let x = work.left + (work_w - w_px) / 2;
-        let y = work.top + ((work_h - h_px) as f32 * 0.38).round() as i32;
-        let x = x.max(work.left);
-        let y = y.max(work.top);
+        let max_x = (work.right - w_px).max(work.left);
+        let max_y = (work.bottom - h_px).max(work.top);
+        let x = (pt.x - w_px / 2).clamp(work.left, max_x);
+        let y = (pt.y - h_px / 2).clamp(work.top, max_y);
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w_px, h_px, SWP_SHOWWINDOW);
         // Win10 圆角：使用窗口区域；半径与界面绘制保持一致
         let r = (16.0 * scale).round() as i32;
@@ -318,11 +327,31 @@ pub fn show_main_window(hwnd: HWND, design_w: f32, design_h: f32) -> ShowInfo {
             let _ = SetWindowRgn(hwnd, rgn, true);
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        force_foreground(hwnd);
         ShowInfo {
             scale,
             width_px: w_px,
             height_px: h_px,
+        }
+    }
+}
+
+/// 可靠地把窗口切到前台并获得键盘焦点（鼠标钩子呼出时也生效）
+pub fn force_foreground(hwnd: HWND) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
     }
 }
@@ -348,6 +377,179 @@ pub fn register_hotkey(hwnd: HWND, mods: u32, vk: u32) -> bool {
 pub fn unregister_hotkey(hwnd: HWND) {
     unsafe {
         let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+    }
+}
+
+// ---------- 鼠标双击呼出 ----------
+
+static MOUSE_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
+static MOUSE_HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static MOUSE_TRIGGER_BTN: AtomicU8 = AtomicU8::new(0);
+static MOUSE_LAST_BTN: AtomicU8 = AtomicU8::new(0);
+static MOUSE_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let want = MOUSE_TRIGGER_BTN.load(Ordering::Relaxed);
+        if want != 0 {
+            let msg = wparam.0 as u32;
+            let clicked = if msg == WM_MBUTTONDOWN_NUM {
+                1u8
+            } else if msg == WM_RBUTTONDOWN_NUM {
+                4u8
+            } else if msg == WM_XBUTTONDOWN_NUM {
+                let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                match (ms.mouseData >> 16) & 0xFFFF {
+                    1 => 2u8,
+                    2 => 3u8,
+                    _ => 0u8,
+                }
+            } else {
+                0u8
+            };
+            if clicked != 0 && clicked == want {
+                let now = GetTickCount64();
+                let last = MOUSE_LAST_MS.load(Ordering::Relaxed);
+                let last_btn = MOUSE_LAST_BTN.load(Ordering::Relaxed);
+                let interval = GetDoubleClickTime().max(150) as u64;
+                if last_btn == clicked && now.saturating_sub(last) <= interval {
+                    MOUSE_LAST_BTN.store(0, Ordering::Relaxed);
+                    MOUSE_LAST_MS.store(0, Ordering::Relaxed);
+                    let h = MOUSE_HOOK_HWND.load(Ordering::Relaxed);
+                    if h != 0 {
+                        let _ = PostMessageW(
+                            HWND(h as *mut _),
+                            WM_APP_MOUSE_TRIGGER,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                } else {
+                    MOUSE_LAST_BTN.store(clicked, Ordering::Relaxed);
+                    MOUSE_LAST_MS.store(now, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+pub fn install_mouse_hook(hwnd: HWND) -> bool {
+    unsafe {
+        MOUSE_HOOK_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), module_handle(), 0) {
+            Ok(h) => {
+                let prev = MOUSE_HOOK_HANDLE.swap(h.0 as isize, Ordering::Relaxed);
+                if prev != 0 {
+                    let _ = UnhookWindowsHookEx(HHOOK(prev as *mut _));
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+pub fn uninstall_mouse_hook() {
+    let h = MOUSE_HOOK_HANDLE.swap(0, Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(h as *mut _));
+        }
+    }
+}
+
+/// 设置触发按键；None 表示禁用鼠标呼出
+pub fn set_mouse_trigger(button: Option<MouseButton>) {
+    MOUSE_TRIGGER_BTN.store(button.map(|b| b.code()).unwrap_or(0), Ordering::Relaxed);
+    MOUSE_LAST_BTN.store(0, Ordering::Relaxed);
+    MOUSE_LAST_MS.store(0, Ordering::Relaxed);
+}
+
+/// 当前前台窗口是否为桌面（Progman / WorkerW 等）
+pub fn is_desktop_foreground() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        if fg == GetShellWindow() || fg == GetDesktopWindow() {
+            return true;
+        }
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(fg, &mut buf);
+        if n <= 0 {
+            return false;
+        }
+        let cls = String::from_utf16_lossy(&buf[..n as usize]);
+        matches!(
+            cls.as_str(),
+            "Progman" | "WorkerW" | "SHELLDLL_DefView" | "SysListView32"
+        )
+    }
+}
+
+// ---------- 系统主题 ----------
+
+pub struct SystemTheme {
+    pub dark: bool,
+    pub accent_rgb: [u8; 3],
+}
+
+fn reg_dword(subkey: &str, value: &str) -> Option<u32> {
+    unsafe {
+        let wsub = wide(subkey);
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(wsub.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let wval = wide(value);
+        let mut data: u32 = 0;
+        let mut cb = 4u32;
+        let mut ty = REG_VALUE_TYPE::default();
+        let r = RegQueryValueExW(
+            hkey,
+            PCWSTR(wval.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(&mut data as *mut u32 as *mut u8),
+            Some(&mut cb),
+        );
+        let _ = RegCloseKey(hkey);
+        if r.is_ok() && ty == REG_DWORD && cb == 4 {
+            Some(data)
+        } else {
+            None
+        }
+    }
+}
+
+/// 读取系统浅色/深色主题与强调色（默认 Windows 蓝 #0078D7）
+pub fn system_theme() -> SystemTheme {
+    let apps_light = reg_dword(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        "AppsUseLightTheme",
+    );
+    let dark = apps_light == Some(0);
+    let accent = reg_dword("Software\\Microsoft\\Windows\\DWM", "AccentColor")
+        .or_else(|| {
+            reg_dword(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
+                "AccentColorMenu",
+            )
+        })
+        .filter(|v| (*v & 0x00FF_FFFF) != 0)
+        .map(|v| {
+            [
+                (v & 0xFF) as u8,
+                ((v >> 8) & 0xFF) as u8,
+                ((v >> 16) & 0xFF) as u8,
+            ]
+        })
+        .unwrap_or([0, 120, 215]);
+    SystemTheme {
+        dark,
+        accent_rgb: accent,
     }
 }
 

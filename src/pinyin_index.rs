@@ -107,6 +107,25 @@ impl Entry {
     }
 }
 
+pub const SIDEBAR_INDEX_CHARS: [char; 27] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R',
+    'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '#',
+];
+
+/// 条目在拼音侧栏中的分组：A–Z 对应 0–25，其余（数字/符号）归入 `#`（26）
+pub fn entry_letter_index(e: &Entry) -> usize {
+    let ch = e
+        .initials
+        .chars()
+        .next()
+        .or_else(|| e.full_pinyin.chars().next())
+        .or_else(|| e.name_lower.chars().next());
+    match ch.map(|c| c.to_ascii_uppercase()) {
+        Some(c) if c.is_ascii_uppercase() => (c as u8 - b'A') as usize,
+        _ => 26,
+    }
+}
+
 fn key_matches(full: &str, initials: &str, word_initials: &str, lower: &str, q: &str) -> bool {
     if q.is_empty() {
         return true;

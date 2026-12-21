@@ -11,7 +11,7 @@ mod render;
 mod storage;
 mod workers;
 
-use model::{log_line, AppPaths};
+use model::{log_line, AppPaths, TriggerConfig};
 use std::sync::{Arc, Mutex};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -111,11 +111,22 @@ fn main() {
     let icon_tx = workers::spawn_icon_worker(sink.clone(), paths.clone());
 
     let tray_ok = platform::add_tray_icon(hwnd, icon);
-    let hotkey_ok = platform::register_hotkey(hwnd, config.hotkey.mods, config.hotkey.vk);
+    let mouse_hook_ok = platform::install_mouse_hook(hwnd);
+    let hotkey_ok = match config.trigger {
+        TriggerConfig::Hotkey(h) => platform::register_hotkey(hwnd, h.mods, h.vk),
+        TriggerConfig::DoubleClick(btn) => {
+            platform::set_mouse_trigger(Some(btn));
+            true
+        }
+    };
+    if !mouse_hook_ok {
+        log_line(&paths, "全局鼠标钩子安装失败");
+    }
     if !hotkey_ok {
         log_line(&paths, "全局热键注册失败（可能被其他程序占用）");
     }
 
+    let trigger_is_hotkey = matches!(config.trigger, TriggerConfig::Hotkey(_));
     let show_initial = arg_show || first_run;
     let mut app = app::App::new(
         hwnd,
@@ -130,6 +141,7 @@ fn main() {
         events,
         sink,
         hotkey_ok,
+        mouse_hook_ok,
     );
 
     if show_initial {
@@ -143,11 +155,19 @@ fn main() {
         SetTimer(hwnd, app::TIMER_REFRESH, 600_000, None);
     }
 
-    if !hotkey_ok {
+    if trigger_is_hotkey && !hotkey_ok {
         platform::show_balloon(
             hwnd,
             "FlashStart",
-            "全局热键注册失败，可能已被其他程序占用。请点击托盘图标进入「管理与设置」修改热键。",
+            "全局热键注册失败，可能已被其他程序占用。请点击托盘图标进入「管理与设置」修改呼出方式。",
+            true,
+        );
+    }
+    if !trigger_is_hotkey && !mouse_hook_ok {
+        platform::show_balloon(
+            hwnd,
+            "FlashStart",
+            "鼠标呼出监听初始化失败，请在「管理与设置」中改用键盘组合键。",
             true,
         );
     }
